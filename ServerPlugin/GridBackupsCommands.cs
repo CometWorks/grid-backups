@@ -384,7 +384,9 @@ public sealed class BackupGridEntry
     public string OwnerName { get; set; }
     public string GridFolderName { get; set; }
     public DateTime LatestBackupLocal { get; set; }
-    public DirectoryInfo Directory { get; set; }
+
+    // The grid folder's key in the store: <owner folder>/<grid folder>
+    public string Folder { get; set; }
 }
 
 public sealed class BackupFileEntry
@@ -393,7 +395,7 @@ public sealed class BackupFileEntry
     public string GridFolderName { get; set; }
     public string FileName { get; set; }
     public double SizeKb { get; set; }
-    public FileInfo File { get; set; }
+    public string Key { get; set; }
 }
 
 public sealed class RestoreBackupResult
@@ -440,7 +442,7 @@ public partial class GridBackupService
     )
     {
         var entries = EnumerateGridDirectories(ownerIds)
-            .Where(entry => MatchesGrid(entry.Directory, gridNameOrEntityId))
+            .Where(entry => MatchesGrid(entry.GridFolderName, gridNameOrEntityId))
             .OrderByDescending(entry => entry.LatestBackupLocal)
             .ToList();
 
@@ -459,17 +461,16 @@ public partial class GridBackupService
         if (grid == null)
             return Array.Empty<BackupFileEntry>();
 
-        var files = grid.GetFiles("*.sbc", SearchOption.TopDirectoryOnly)
-            .OrderByDescending(file => file.LastWriteTimeUtc)
+        var files = Wait(Store.Backups(grid.Folder, withInfo: false))
             .Select(
-                (file, index) =>
+                (entry, index) =>
                     new BackupFileEntry
                     {
                         Index = index + 1,
-                        GridFolderName = grid.Name,
-                        FileName = file.Name,
-                        SizeKb = file.Length / 1024.0,
-                        File = file,
+                        GridFolderName = grid.GridFolderName,
+                        FileName = entry.Name,
+                        SizeKb = entry.Bytes / 1024.0,
+                        Key = entry.Key,
                     }
             )
             .ToList();
@@ -507,17 +508,20 @@ public partial class GridBackupService
         if (grid == null)
             return Fail("Grid not found.");
 
-        var file = grid.GetFiles("*.sbc", SearchOption.TopDirectoryOnly)
-            .OrderByDescending(candidate => candidate.LastWriteTimeUtc)
+        var store = Store;
+        var file = Wait(store.Backups(grid.Folder, withInfo: false))
             .Skip(backupNumber - 1)
             .FirstOrDefault();
         if (file == null)
             return Fail("Backup not found. Check if the number is in range.");
 
+        var bytes = Wait(store.Get(file.Key));
         if (
-            !MyObjectBuilderSerializerKeen.DeserializeXML<MyObjectBuilder_Definitions>(
-                file.FullName,
-                out var definitions
+            bytes == null
+            || !MyObjectBuilderSerializerKeen.DeserializeXML(
+                bytes,
+                out MyObjectBuilder_Definitions definitions,
+                out _
             )
         )
             return Fail("Backup file could not be read.");
@@ -530,7 +534,7 @@ public partial class GridBackupService
         if (!keepOriginalPosition)
             MoveBuildersNearPosition(builders, spawnPosition.Value);
 
-        return new LoadedBackup { Builders = builders, FilePath = file.FullName };
+        return new LoadedBackup { Builders = builders, FilePath = file.Key };
     }
 
     // Spawns a read backup's grids; game thread
@@ -556,34 +560,31 @@ public partial class GridBackupService
     // a big owner of in another owner's folder (the owner markers), each once
     private IEnumerable<BackupGridEntry> EnumerateGridDirectories(IEnumerable<long> ownerIds)
     {
-        var seen = new HashSet<string>();
-        Dictionary<long, List<DirectoryInfo>> all = null;
+        var store = Store;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<long, List<string>> all = null;
         foreach (var ownerId in ownerIds.Distinct())
         {
-            var ownerPath = CreatePathForPlayer(BackupRoot, ownerId);
-            var dirs = Directory.Exists(ownerPath)
-                ? new DirectoryInfo(ownerPath).GetDirectories("*", SearchOption.TopDirectoryOnly)
-                : Array.Empty<DirectoryInfo>();
-            var marked = GridIdsOf(new[] { ownerId });
+            var ownerFolder = PlayerFolderName(ownerId);
+            IEnumerable<string> dirs = Wait(store.Folders(ownerFolder))
+                .Select(grid => ownerFolder + "/" + grid);
+            var marked = Wait(store.GridsOf(ownerId));
             if (marked.Count > 0)
             {
                 all ??= GridDirectories();
                 dirs = dirs.Concat(
-                        marked.SelectMany(id =>
-                            all.TryGetValue(id, out var list) ? list : new List<DirectoryInfo>()
-                        )
+                    marked.SelectMany(id =>
+                        all.TryGetValue(id, out var list) ? list : new List<string>()
                     )
-                    .ToArray();
+                );
             }
 
-            foreach (var dir in dirs)
+            foreach (var dir in dirs.ToList())
             {
-                if (!seen.Add(dir.FullName))
+                if (!seen.Add(dir))
                     continue;
 
-                var latest = dir.GetFiles("*.sbc", SearchOption.TopDirectoryOnly)
-                    .OrderByDescending(file => file.LastWriteTimeUtc)
-                    .FirstOrDefault();
+                var latest = Wait(store.Backups(dir, withInfo: false)).FirstOrDefault();
                 if (latest == null)
                     continue;
 
@@ -591,9 +592,9 @@ public partial class GridBackupService
                 {
                     OwnerIdentityId = ownerId,
                     OwnerName = GetOwnerDisplayName(ownerId),
-                    GridFolderName = dir.Name,
-                    LatestBackupLocal = latest.LastWriteTime,
-                    Directory = dir,
+                    GridFolderName = dir.Substring(dir.IndexOf('/') + 1),
+                    LatestBackupLocal = latest.WrittenUtc.ToLocalTime(),
+                    Folder = dir,
                 };
             }
         }
@@ -620,13 +621,13 @@ public partial class GridBackupService
         }
     }
 
-    private DirectoryInfo FindGridDirectory(IEnumerable<long> ownerIds, string gridNameOrEntityId)
+    private BackupGridEntry FindGridDirectory(IEnumerable<long> ownerIds, string gridNameOrEntityId)
     {
-        var dirs = ListBackedUpGrids(ownerIds).Select(entry => entry.Directory).ToList();
+        var dirs = ListBackedUpGrids(ownerIds);
         if (int.TryParse(gridNameOrEntityId, out var index) && index >= 1 && index <= dirs.Count)
             return dirs[index - 1];
 
-        return dirs.FirstOrDefault(dir => MatchesGrid(dir, gridNameOrEntityId));
+        return dirs.FirstOrDefault(dir => MatchesGrid(dir.GridFolderName, gridNameOrEntityId));
     }
 
     private string GetOwnerDisplayName(long ownerId)
@@ -638,12 +639,11 @@ public partial class GridBackupService
         return identity == null ? ownerId.ToString() : $"{identity.DisplayName} #{ownerId}";
     }
 
-    private static bool MatchesGrid(DirectoryInfo dir, string gridNameOrEntityId)
+    private static bool MatchesGrid(string name, string gridNameOrEntityId)
     {
-        if (dir == null || string.IsNullOrWhiteSpace(gridNameOrEntityId))
+        if (name == null || string.IsNullOrWhiteSpace(gridNameOrEntityId))
             return false;
 
-        var name = dir.Name;
         var lastUnderscore = name.LastIndexOf('_');
         var gridName = lastUnderscore < 0 ? name : name.Substring(0, lastUnderscore);
         var entityId = lastUnderscore < 0 ? string.Empty : name.Substring(lastUnderscore + 1);

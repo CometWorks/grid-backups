@@ -77,9 +77,6 @@ public sealed class GridLossLog : IPluginGridHandover
         this.plugin = plugin;
     }
 
-    private string Folder =>
-        Path.Combine(plugin.Backups.BackupRoot, GridBackupService.LossesFolder);
-
     // --- patches --------------------------------------------------------------
 
     public static void Patch(Harmony harmony, Logger log)
@@ -313,14 +310,12 @@ public sealed class GridLossLog : IPluginGridHandover
         {
             try
             {
-                var folder = Folder;
-                Directory.CreateDirectory(folder);
-                Json.WriteFile(
-                    Path.Combine(
-                        folder,
-                        $"{entry.TimeUtc:yyyyMMddHHmmssfff}_{entry.GridId}_{Guid.NewGuid():N}.json"
-                    ),
-                    entry
+                GridBackupService.Wait(
+                    plugin.Backups.Store.PutRecord(
+                        "losses",
+                        $"{entry.TimeUtc:yyyyMMddHHmmssfff}_{entry.GridId}_{Guid.NewGuid():N}",
+                        entry
+                    )
                 );
                 plugin.Log.Info(
                     "Grid loss logged",
@@ -340,18 +335,12 @@ public sealed class GridLossLog : IPluginGridHandover
     }
 
     // Every logged loss, newest first
-    public List<LossEntry> ReadAll()
-    {
-        var dir = new DirectoryInfo(Folder);
-        if (!dir.Exists)
-            return new List<LossEntry>();
-
-        return dir.GetFiles("*.json")
-            .Select(file => Json.ReadFile<LossEntry>(file.FullName))
-            .Where(entry => entry != null)
+    // Worker only: reads the store
+    public List<LossEntry> ReadAll() =>
+        GridBackupService
+            .Wait(plugin.Backups.Store.Records<LossEntry>("losses"))
             .OrderByDescending(entry => entry.TimeUtc)
             .ToList();
-    }
 
     private sealed class Tracked
     {
