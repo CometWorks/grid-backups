@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace ServerPlugin;
@@ -23,7 +25,9 @@ public sealed class BackupEntry
 /// Where the backups live (SE-2279). Keys are '/' separated paths below the backup root:
 /// <c>&lt;owner folder&gt;/&lt;grid folder&gt;/&lt;name&gt;.sbc</c>, the backupId of the companion
 /// operations. A backup is written once and never changed, so no call needs a lock: a key that is
-/// taken is refused, a delete of a missing key does nothing. The owner index finds a grid for every
+/// taken is refused, a delete of a missing key does nothing. The file backend still has a lock per grid
+/// folder (LockGrid), which the processes sharing the directory take around one backup of a grid: its
+/// minimum delay, its write and its retention cleanup. The owner index finds a grid for every
 /// big owner of a backup, not only the one whose folder holds it. Records are the loss log and the
 /// restore records, JSON, one per event. The file backend is the shared directory (or the server's
 /// own folder); the cluster's storage service (SE-2282) is the other. Every call can take network
@@ -83,6 +87,43 @@ public sealed class FileGridBackupStore : IGridBackupStore
     }
 
     private static string SidecarPath(string path) => Path.ChangeExtension(path, ".json");
+
+    /// <summary>
+    /// The grid folder's lock across the processes that share the directory: a record lock on the first
+    /// byte of .backup.lock. Waits up to 5 s for another holder, then throws IOException.
+    /// </summary>
+    public IDisposable LockGrid(string folder)
+    {
+        var directory = PathOf(folder);
+        Directory.CreateDirectory(directory);
+        var stream = new FileStream(
+            Path.Combine(directory, ".backup.lock"),
+            FileMode.OpenOrCreate,
+            FileAccess.ReadWrite,
+            FileShare.ReadWrite
+        );
+        var wait = Stopwatch.StartNew();
+        try
+        {
+            while (true)
+            {
+                try
+                {
+                    stream.Lock(0, 1);
+                    return stream;
+                }
+                catch (IOException) when (wait.Elapsed < TimeSpan.FromSeconds(5))
+                {
+                    Thread.Sleep(25);
+                }
+            }
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
+    }
 
     public Task<bool> Put(string key, byte[] backup, BackupInfo info)
     {

@@ -392,10 +392,11 @@ public sealed partial class GridBackupService
                 PlayerFolderName(ownerIdentity) + "/" + GridFolderName(gridName, primaryEntityId);
 
             string key;
-            // One backup of a grid at a time in this process. Across cluster processes the keys are unique
-            // and a backup is never changed, so no lock across them is needed: two daily backups of a day
-            // race for one key and the second is refused, two retention cleanups delete the same old file.
+            // One backup of a grid at a time: in this process, and with the file backend across the
+            // processes that share the directory, so the minimum delay and the retention count hold when
+            // two of them back up the same grid.
             lock (gridLocks.GetOrAdd(gridFolder, _ => new object()))
+            using ((store as FileGridBackupStore)?.LockGrid(gridFolder))
             {
                 var existing = Wait(store.Backups(gridFolder, withInfo: false));
                 if (PluginCluster.IsClusterProcess)
