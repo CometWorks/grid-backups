@@ -44,21 +44,48 @@ public sealed partial class GridBackupService
 
     private GridBackupsConfig Config => plugin.Config;
 
+    // The backup root by folder name: resolved, and its folder made, once. In a cluster it is in the
+    // shared directory, which can be a network mount where each file call takes round trips.
+    private readonly object rootLock = new object();
+    private (string Folder, bool Quasar, string Path) root;
+
     public string BackupRoot
     {
         get
         {
-            var root =
-                PluginCluster.IsClusterProcess ? PluginStorage.GetSharedDirectory(PluginId)
-                : Config.UseQuasarConfigFolder ? ResolveQuasarConfigRoot()
-                : MyFileSystem.UserDataPath;
-
             var folder = SanitizeSegment(Config.BackupFolderName, "GridBackups");
-            var path = Path.Combine(root, folder);
-            Directory.CreateDirectory(path);
-            return path;
+            lock (rootLock)
+            {
+                var quasar = Config.UseQuasarConfigFolder;
+                if (root.Folder == folder && root.Quasar == quasar && root.Path != null)
+                    return root.Path;
+                var parent =
+                    PluginCluster.IsClusterProcess ? PluginStorage.GetSharedDirectory(PluginId)
+                    : quasar ? ResolveQuasarConfigRoot()
+                    : MyFileSystem.UserDataPath;
+                var path = Path.Combine(parent, folder);
+                Directory.CreateDirectory(path);
+                root = (folder, quasar, path);
+                return path;
+            }
         }
     }
+
+    // The process that deletes backups past DeleteBackupsOlderThanDays. In a cluster with a Gateway
+    // that is the World Authority alone, which runs next to the shared storage, rather than every node
+    // walking every backup of the cluster each hour. Nodes that only share a storage root have no
+    // World Authority, so each of them sweeps, as before.
+    private static readonly Lazy<bool> Sweeper = new Lazy<bool>(SweepsHere);
+
+    internal static bool SweepsHere() =>
+        string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CLUSTER_GATEWAY_REGISTRY"))
+        || string.Equals(
+            Environment.GetEnvironmentVariable("CLUSTER_NODE_ROLE"),
+            "WA",
+            StringComparison.OrdinalIgnoreCase
+        );
+
+    private int sweeping;
 
     public void Update()
     {
@@ -73,6 +100,27 @@ public sealed partial class GridBackupService
         }
 
         var now = DateTime.UtcNow;
+        if (
+            (now - lastCleanupUtc).TotalHours >= 1
+            && Sweeper.Value
+            && Interlocked.CompareExchange(ref sweeping, 1, 0) == 0
+        )
+            Task.Run(() =>
+            {
+                try
+                {
+                    CleanupOldBackupsIfDue();
+                }
+                catch (Exception ex)
+                {
+                    plugin.Log.Error("Deleting old backups failed", ex);
+                }
+                finally
+                {
+                    Volatile.Write(ref sweeping, 0);
+                }
+            });
+
         if (now < nextScanUtc)
             return;
 
@@ -378,7 +426,6 @@ public sealed partial class GridBackupService
 
                     CleanUpDirectory(pathForGrid);
                 }
-            CleanupOldBackupsIfDue();
 
             var backupUtc = DateTime.UtcNow;
             var blockCount = builders.Sum(g => g.CubeBlocks?.Count ?? 0);

@@ -48,6 +48,7 @@ public sealed class Rig : IDisposable
         "HOME",
         "CLUSTER_NODE_ID",
         "CLUSTER_GATEWAY_REGISTRY",
+        "CLUSTER_NODE_ROLE",
         PluginStorage.SharedRootVariable,
     };
 
@@ -192,6 +193,20 @@ public sealed class StorageTests : IDisposable
         // Whatever the standalone setting
         rig.Config.UseQuasarConfigFolder = false;
         Assert.Equal(expected, rig.Service.BackupRoot);
+    }
+
+    // SE-2279: with a Gateway only the World Authority walks the shared storage for old backups
+    [Theory]
+    [InlineData(null, null, true)]
+    [InlineData(null, "Regular", true)]
+    [InlineData("http://10.0.0.1:27100", null, false)]
+    [InlineData("http://10.0.0.1:27100", "Regular", false)]
+    [InlineData("http://10.0.0.1:27100", "WA", true)]
+    public void OldBackupsSweptByOneProcess(string gateway, string role, bool sweeps)
+    {
+        Environment.SetEnvironmentVariable("CLUSTER_GATEWAY_REGISTRY", gateway);
+        Environment.SetEnvironmentVariable("CLUSTER_NODE_ROLE", role);
+        Assert.Equal(sweeps, (bool)Rig.Call(typeof(GridBackupService), "SweepsHere"));
     }
 
     [Fact]

@@ -309,11 +309,11 @@ public sealed class GridLossLog : IPluginGridHandover
 
     private void Write(LossEntry entry)
     {
-        var folder = Folder;
         Task.Run(() =>
         {
             try
             {
+                var folder = Folder;
                 Directory.CreateDirectory(folder);
                 Json.WriteFile(
                     Path.Combine(
