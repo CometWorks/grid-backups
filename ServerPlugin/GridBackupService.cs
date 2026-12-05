@@ -396,8 +396,8 @@ public sealed partial class GridBackupService
             // processes that share the directory, so the minimum delay and the retention count hold when
             // two of them back up the same grid.
             lock (gridLocks.GetOrAdd(gridFolder, _ => new object()))
-            using ((store as FileGridBackupStore)?.LockGrid(gridFolder))
             {
+                using var folderLock = (store as FileGridBackupStore)?.LockGrid(gridFolder);
                 var existing = Wait(store.Backups(gridFolder, withInfo: false));
                 if (PluginCluster.IsClusterProcess)
                 {
