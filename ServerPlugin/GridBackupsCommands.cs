@@ -4,12 +4,14 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using PluginSdk.Commands;
 using Sandbox;
 using Sandbox.Common.ObjectBuilders;
 using Sandbox.Game.Entities;
 using Sandbox.Game.Multiplayer;
 using Sandbox.Game.World;
+using Sandbox.ModAPI;
 using VRage;
 using VRage.Game;
 using VRage.Game.ModAPI;
@@ -40,15 +42,55 @@ public sealed class GridBackupsCommands : CommandModule
         if (!TryResolvePlayer(playerNameOrSteamId, out var identityId, out var playerName))
             return Single("Player not found.");
 
-        var ownerIds = new[] { identityId };
-        return string.IsNullOrWhiteSpace(gridNameOrEntityId)
-            ? FormatGridList(
-                plugin.Backups.ListBackedUpGrids(ownerIds),
-                $"Backed up grids for {playerName}"
-            )
-            : FormatFileList(
-                plugin.Backups.ListBackupFiles(ownerIds, gridNameOrEntityId),
-                gridNameOrEntityId
+        return ListGridsOrFiles(
+            plugin,
+            new[] { identityId },
+            gridNameOrEntityId,
+            $"Backed up grids for {playerName}"
+        );
+    }
+
+    // The backups are walked on a worker: in a cluster they are in the shared storage, which can
+    // be a network mount where each file call takes round trips. The reply comes on the game thread.
+    private IEnumerable<string> ListGridsOrFiles(
+        Plugin plugin,
+        long[] ownerIds,
+        string gridNameOrEntityId,
+        string title
+    )
+    {
+        if (string.IsNullOrWhiteSpace(gridNameOrEntityId))
+            Later(
+                () => plugin.Backups.ListBackedUpGrids(ownerIds),
+                grids => FormatGridList(grids, title)
+            );
+        else
+            Later(
+                () => plugin.Backups.ListBackupFiles(ownerIds, gridNameOrEntityId),
+                files => FormatFileList(files, gridNameOrEntityId)
+            );
+        return Array.Empty<string>();
+    }
+
+    private void Later<T>(Func<T> work, Func<T, IEnumerable<string>> format)
+    {
+        var context = Context;
+        Task.Run(work)
+            .ContinueWith(task =>
+                MyAPIGateway.Utilities.InvokeOnGameThread(() =>
+                {
+                    IEnumerable<string> lines;
+                    if (task.Status == TaskStatus.RanToCompletion)
+                        lines = format(task.Result);
+                    else
+                    {
+                        var error = task.Exception?.GetBaseException();
+                        Plugin.Instance?.Log.Error("Grid backup command failed", error);
+                        lines = Single($"Grid backup storage failed: {error?.Message}");
+                    }
+                    foreach (var line in lines)
+                        context.Respond(line);
+                })
             );
     }
 
@@ -64,14 +106,12 @@ public sealed class GridBackupsCommands : CommandModule
         if (faction == null)
             return Single("Faction not found.");
 
-        var ownerIds = faction.Members.Keys.ToArray();
-        var title = $"Backed up grids for [{faction.Tag}] {faction.Name}";
-        return string.IsNullOrWhiteSpace(gridNameOrEntityId)
-            ? FormatGridList(plugin.Backups.ListBackedUpGrids(ownerIds), title)
-            : FormatFileList(
-                plugin.Backups.ListBackupFiles(ownerIds, gridNameOrEntityId),
-                gridNameOrEntityId
-            );
+        return ListGridsOrFiles(
+            plugin,
+            faction.Members.Keys.ToArray(),
+            gridNameOrEntityId,
+            $"Backed up grids for [{faction.Tag}] {faction.Name}"
+        );
     }
 
     [Command("find", "Finds backed up grids matching a name or entity id")]
@@ -82,10 +122,12 @@ public sealed class GridBackupsCommands : CommandModule
         if (plugin?.Backups == null)
             return Single(NotLoaded);
 
-        return FormatGridList(
-            plugin.Backups.FindBackedUpGrids(gridNameOrEntityId),
-            $"Find results for {gridNameOrEntityId}"
+        var owners = plugin.Backups.KnownOwnerIds();
+        Later(
+            () => plugin.Backups.FindBackedUpGrids(owners, gridNameOrEntityId),
+            grids => FormatGridList(grids, $"Find results for {gridNameOrEntityId}")
         );
+        return Array.Empty<string>();
     }
 
     [Command("restore", "Restores a backed up grid")]
@@ -187,24 +229,46 @@ public sealed class GridBackupsCommands : CommandModule
                 character.PositionComp.GetPosition() + character.WorldMatrix.Forward * 100.0;
         }
 
-        var result = plugin.Backups.RestoreBackup(
-            ownerIds,
-            gridNameOrEntityId,
-            backupNumber,
-            keepOriginalPosition,
-            spawnPosition,
-            force
-        );
-        if (result.Success)
-        {
-            plugin.Log.Info(
-                "Grid backup restored",
-                new { result.FilePath, caller = Context.Caller.Name }
+        var ids = ownerIds.ToArray();
+        var caller = Context.Caller.Name;
+        var context = Context;
+        // The backup is found and read on a worker, the grids spawned on the game thread
+        Task.Run(() =>
+                plugin.Backups.LoadBackup(
+                    ids,
+                    gridNameOrEntityId,
+                    backupNumber,
+                    keepOriginalPosition,
+                    spawnPosition
+                )
+            )
+            .ContinueWith(task =>
+                MyAPIGateway.Utilities.InvokeOnGameThread(() =>
+                {
+                    RestoreBackupResult result;
+                    if (task.Status != TaskStatus.RanToCompletion)
+                    {
+                        var error = task.Exception?.GetBaseException();
+                        plugin.Log.Error("Grid backup restore failed", error);
+                        result = RestoreBackupResult.Fail(
+                            $"Grid backup storage failed: {error?.Message}"
+                        );
+                    }
+                    else
+                        result =
+                            task.Result.Error ?? plugin.Backups.SpawnBackup(task.Result, force);
+                    if (result.Success)
+                    {
+                        plugin.Log.Info("Grid backup restored", new { result.FilePath, caller });
+                        context.Respond(
+                            $"Restored {Path.GetFileName(result.FilePath)} successfully."
+                        );
+                    }
+                    else
+                        context.Respond(result.Message);
+                })
             );
-            return $"Restored {Path.GetFileName(result.FilePath)} successfully.";
-        }
-
-        return result.Message;
+        return null;
     }
 
     private static IEnumerable<string> FormatGridList(
@@ -381,9 +445,15 @@ public partial class GridBackupService
         return entries;
     }
 
-    public IReadOnlyList<BackupGridEntry> FindBackedUpGrids(string gridNameOrEntityId)
+    // Game thread: the identities whose backups find looks through
+    public IReadOnlyList<long> KnownOwnerIds() => EnumerateKnownOwnerIds().ToList();
+
+    public IReadOnlyList<BackupGridEntry> FindBackedUpGrids(
+        IReadOnlyList<long> ownerIds,
+        string gridNameOrEntityId
+    )
     {
-        var entries = EnumerateGridDirectories(EnumerateKnownOwnerIds())
+        var entries = EnumerateGridDirectories(ownerIds)
             .Where(entry => MatchesGrid(entry.Directory, gridNameOrEntityId))
             .OrderByDescending(entry => entry.LatestBackupLocal)
             .ToList();
@@ -421,31 +491,42 @@ public partial class GridBackupService
         return files;
     }
 
-    public RestoreBackupResult RestoreBackup(
+    // A backup read for a restore: its grids, already moved, or why there are none
+    public sealed class LoadedBackup
+    {
+        public RestoreBackupResult Error;
+        public List<MyObjectBuilder_CubeGrid> Builders;
+        public string FilePath;
+    }
+
+    // Finds and reads the backup; any thread
+    public LoadedBackup LoadBackup(
         IEnumerable<long> ownerIds,
         string gridNameOrEntityId,
         int backupNumber,
         bool keepOriginalPosition,
-        Vector3D? spawnPosition,
-        bool force
+        Vector3D? spawnPosition
     )
     {
+        LoadedBackup Fail(string message) =>
+            new LoadedBackup { Error = RestoreBackupResult.Fail(message) };
+
         if (backupNumber < 1)
-            return RestoreBackupResult.Fail("Backup number must be at least 1.");
+            return Fail("Backup number must be at least 1.");
 
         if (!keepOriginalPosition && !spawnPosition.HasValue)
-            return RestoreBackupResult.Fail("No restore spawn position is available.");
+            return Fail("No restore spawn position is available.");
 
         var grid = FindGridDirectory(ownerIds, gridNameOrEntityId);
         if (grid == null)
-            return RestoreBackupResult.Fail("Grid not found.");
+            return Fail("Grid not found.");
 
         var file = grid.GetFiles("*.sbc", SearchOption.TopDirectoryOnly)
             .OrderByDescending(candidate => candidate.LastWriteTimeUtc)
             .Skip(backupNumber - 1)
             .FirstOrDefault();
         if (file == null)
-            return RestoreBackupResult.Fail("Backup not found. Check if the number is in range.");
+            return Fail("Backup not found. Check if the number is in range.");
 
         if (
             !MyObjectBuilderSerializerKeen.DeserializeXML<MyObjectBuilder_Definitions>(
@@ -453,16 +534,23 @@ public partial class GridBackupService
                 out var definitions
             )
         )
-            return RestoreBackupResult.Fail("Backup file could not be read.");
+            return Fail("Backup file could not be read.");
 
         var blueprint = definitions.ShipBlueprints?.FirstOrDefault();
         var builders = blueprint?.CubeGrids?.Where(builder => builder != null).ToList();
         if (builders == null || builders.Count == 0)
-            return RestoreBackupResult.Fail("Backup file contains no grids.");
+            return Fail("Backup file contains no grids.");
 
         if (!keepOriginalPosition)
             MoveBuildersNearPosition(builders, spawnPosition.Value);
 
+        return new LoadedBackup { Builders = builders, FilePath = file.FullName };
+    }
+
+    // Spawns a read backup's grids; game thread
+    public RestoreBackupResult SpawnBackup(LoadedBackup backup, bool force)
+    {
+        var builders = backup.Builders;
         MyEntities.RemapObjectBuilderCollection(builders.Cast<MyObjectBuilder_EntityBase>());
         foreach (var builder in builders)
             builder.PersistentFlags |= MyPersistentEntityFlags2.InScene;
@@ -475,7 +563,7 @@ public partial class GridBackupService
         foreach (var builder in builders)
             MyEntities.CreateFromObjectBuilderAndAdd(builder, fadeIn: false);
 
-        return RestoreBackupResult.Ok(file.FullName);
+        return RestoreBackupResult.Ok(backup.FilePath);
     }
 
     // The grid folders in each owner's folder, and those of grids the owner is
