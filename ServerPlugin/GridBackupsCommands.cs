@@ -59,21 +59,23 @@ public sealed class GridBackupsCommands : CommandModule
         string title
     )
     {
-        if (string.IsNullOrWhiteSpace(gridNameOrEntityId))
-            Later(
+        return string.IsNullOrWhiteSpace(gridNameOrEntityId)
+            ? Later(
                 () => plugin.Backups.ListBackedUpGrids(ownerIds),
                 grids => FormatGridList(grids, title)
-            );
-        else
-            Later(
+            )
+            : Later(
                 () => plugin.Backups.ListBackupFiles(ownerIds, gridNameOrEntityId),
                 files => FormatFileList(files, gridNameOrEntityId)
             );
-        return Array.Empty<string>();
     }
 
-    private void Later<T>(Func<T> work, Func<T, IEnumerable<string>> format)
+    // The work on a worker and the reply from the game thread when it is done. The console takes
+    // a command's replies only while the command runs, so for it the work runs in place.
+    private IEnumerable<string> Later<T>(Func<T> work, Func<T, IEnumerable<string>> format)
     {
+        if (Context.Caller.IsConsole)
+            return format(work()).ToList();
         var context = Context;
         Task.Run(work)
             .ContinueWith(task =>
@@ -92,6 +94,7 @@ public sealed class GridBackupsCommands : CommandModule
                         context.Respond(line);
                 })
             );
+        return Array.Empty<string>();
     }
 
     [Command("list faction", "Lists backed up grids for a faction")]
@@ -123,11 +126,10 @@ public sealed class GridBackupsCommands : CommandModule
             return Single(NotLoaded);
 
         var owners = plugin.Backups.KnownOwnerIds();
-        Later(
+        return Later(
             () => plugin.Backups.FindBackedUpGrids(owners, gridNameOrEntityId),
             grids => FormatGridList(grids, $"Find results for {gridNameOrEntityId}")
         );
-        return Array.Empty<string>();
     }
 
     [Command("restore", "Restores a backed up grid")]
@@ -231,44 +233,28 @@ public sealed class GridBackupsCommands : CommandModule
 
         var ids = ownerIds.ToArray();
         var caller = Context.Caller.Name;
-        var context = Context;
         // The backup is found and read on a worker, the grids spawned on the game thread
-        Task.Run(() =>
-                plugin.Backups.LoadBackup(
-                    ids,
-                    gridNameOrEntityId,
-                    backupNumber,
-                    keepOriginalPosition,
-                    spawnPosition
-                )
-            )
-            .ContinueWith(task =>
-                MyAPIGateway.Utilities.InvokeOnGameThread(() =>
+        var lines = Later(
+                () =>
+                    plugin.Backups.LoadBackup(
+                        ids,
+                        gridNameOrEntityId,
+                        backupNumber,
+                        keepOriginalPosition,
+                        spawnPosition
+                    ),
+                loaded =>
                 {
-                    RestoreBackupResult result;
-                    if (task.Status != TaskStatus.RanToCompletion)
-                    {
-                        var error = task.Exception?.GetBaseException();
-                        plugin.Log.Error("Grid backup restore failed", error);
-                        result = RestoreBackupResult.Fail(
-                            $"Grid backup storage failed: {error?.Message}"
-                        );
-                    }
-                    else
-                        result =
-                            task.Result.Error ?? plugin.Backups.SpawnBackup(task.Result, force);
-                    if (result.Success)
-                    {
-                        plugin.Log.Info("Grid backup restored", new { result.FilePath, caller });
-                        context.Respond(
-                            $"Restored {Path.GetFileName(result.FilePath)} successfully."
-                        );
-                    }
-                    else
-                        context.Respond(result.Message);
-                })
-            );
-        return null;
+                    var result = loaded.Error ?? plugin.Backups.SpawnBackup(loaded, force);
+                    if (!result.Success)
+                        return Single(result.Message);
+                    plugin.Log.Info("Grid backup restored", new { result.FilePath, caller });
+                    return Single($"Restored {Path.GetFileName(result.FilePath)} successfully.");
+                }
+            )
+            .ToList();
+        // Empty when the reply comes later
+        return lines.Count == 0 ? null : string.Join("\n", lines);
     }
 
     private static IEnumerable<string> FormatGridList(
