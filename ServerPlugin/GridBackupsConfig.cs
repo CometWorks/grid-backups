@@ -180,6 +180,30 @@ public class GridBackupsConfig : PluginConfig
         set => SetField(ref field, value);
     } = 20;
 
+    [IntOption(
+        16,
+        1048576,
+        "In a cluster: megabytes of backups a node may hold on its own disk while the shared storage can't be reached. When full, backups wait for a later scan.",
+        Parent = "retention"
+    )]
+    public int UploadQueueMegabytes
+    {
+        get;
+        set => SetField(ref field, value);
+    } = 2048;
+
+    [IntOption(
+        0,
+        600,
+        "In a cluster: seconds a stopping node waits for its queued backups to reach the shared storage. What is left is sent when the node starts again.",
+        Parent = "retention"
+    )]
+    public int UploadQueueStopSeconds
+    {
+        get;
+        set => SetField(ref field, value);
+    } = 30;
+
     [IntOption(1, 1000, "Normal backup files to keep per grid", Parent = "retention")]
     public int NumberOfBackupSaves
     {

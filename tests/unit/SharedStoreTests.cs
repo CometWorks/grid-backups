@@ -1,0 +1,408 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using PluginSdk.Clustering;
+using PluginSdk.Storage;
+using ServerPlugin;
+using Xunit;
+
+namespace GridBackups.Tests;
+
+// SE-2282: the store of a cluster with a storage service, on PluginSdk's SharedStore, and the upload
+// queue in front of it. The service here is the SDK's file backend on a shared root, registered as the
+// provider a cluster node registers for the real service.
+public sealed class SharedStoreTests : IDisposable
+{
+    private const string PluginId = GridBackupService.PluginId;
+    private readonly Rig rig = new();
+    private readonly string root;
+    private readonly ISharedStoreProvider service;
+
+    public SharedStoreTests()
+    {
+        PluginCluster.BindOwner(PluginId, typeof(Plugin).Assembly);
+        Environment.SetEnvironmentVariable("CLUSTER_NODE_ID", "node-1");
+        Environment.SetEnvironmentVariable(PluginStorage.SharedRootVariable, rig.Sub("shared"));
+        Environment.SetEnvironmentVariable("CLUSTER_DATA_ROOT", rig.Sub("node-data"));
+        root = rig.Sub("shared", "plugins", PluginStorage.FolderName(PluginId), "GridBackups");
+        Environment.SetEnvironmentVariable("CLUSTER_STORAGE", "test");
+        service = (ISharedStoreProvider)
+            Activator.CreateInstance(
+                typeof(PluginStorage).Assembly.GetType("PluginSdk.Storage.LocalSharedStore"),
+                rig.Sub("shared")
+            );
+        Assert.True(PluginStorage.RegisterStoreProvider(service));
+    }
+
+    public void Dispose()
+    {
+        (rig.Service.Store as IDisposable)?.Dispose();
+        PluginStorage.UnregisterStoreProvider(service);
+        Environment.SetEnvironmentVariable("CLUSTER_STORAGE", null);
+        Environment.SetEnvironmentVariable("CLUSTER_DATA_ROOT", null);
+        rig.Dispose();
+    }
+
+    private QueuedGridBackupStore Queue => (QueuedGridBackupStore)rig.Service.Store;
+
+    private IGridBackupStore Shared =>
+        (IGridBackupStore)
+            typeof(QueuedGridBackupStore)
+                .GetField("inner", BindingFlags.NonPublic | BindingFlags.Instance)
+                .GetValue(Queue);
+
+    private static BackupInfo Info(long grid, params long[] owners) =>
+        new BackupInfo
+        {
+            GridId = grid,
+            Name = "Ship",
+            OwnerIdentityIds = owners.ToList(),
+            TakenUtc = DateTime.UtcNow,
+            Blocks = 8,
+        };
+
+    private static byte[] Bytes(string text) => Encoding.UTF8.GetBytes(text);
+
+    private static async Task Until(Func<bool> done, string what)
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (!done())
+        {
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10), "Timed out waiting for " + what);
+            await Task.Delay(20);
+        }
+    }
+
+    [Fact]
+    public async Task SharedStoreAndFileStoreAreTheSameFiles()
+    {
+        var shared = Shared;
+        Assert.True(
+            await shared.Put("7/Ship_1/2026_12_05_10_00_00_a.sbc", Bytes("<one/>"), Info(1, 7, 8))
+        );
+        // A blob over the record limit goes the upload way
+        var big = new byte[SharedStore.MaxRecordBytes + 10];
+        new Random(1).NextBytes(big);
+        Assert.True(await shared.Put("7/Ship_1/2026_12_05_11_00_00_b.sbc", big, Info(1, 7)));
+        Assert.False(
+            await shared.Put("7/Ship_1/2026_12_05_11_00_00_b.sbc", Bytes("other"), Info(1, 9))
+        );
+
+        // The layout of the file backend: backup, side file, owner markers
+        Assert.Equal(
+            "<one/>",
+            File.ReadAllText(Path.Combine(root, "7", "Ship_1", "2026_12_05_10_00_00_a.sbc"))
+        );
+        Assert.True(File.Exists(Path.Combine(root, "7", "Ship_1", "2026_12_05_10_00_00_a.json")));
+        Assert.True(File.Exists(Path.Combine(root, ".owners", "8", "1")));
+        Assert.False(
+            File.Exists(Path.Combine(root, ".owners", "9", "1")),
+            "a refused put writes nothing"
+        );
+
+        var files = new FileGridBackupStore(root);
+        Assert.True(
+            await files.Put("8/Other_2/2026_12_05_12_00_00_c.sbc", Bytes("<two/>"), Info(2, 8))
+        );
+
+        foreach (IGridBackupStore store in new[] { shared, files })
+        {
+            Assert.Equal(new[] { "7", "8" }, (await store.Folders("")).OrderBy(n => n));
+            Assert.Equal(new[] { "Ship_1" }, await store.Folders("7"));
+            var backups = await store.Backups("7/Ship_1", withInfo: true);
+            Assert.Equal(2, backups.Count);
+            Assert.Equal("2026_12_05_11_00_00_b.sbc", backups[0].Name);
+            Assert.Equal(big.Length, backups[0].Bytes);
+            Assert.All(backups, backup => Assert.Equal(1, backup.Info.GridId));
+            Assert.Null((await store.Backups("7/Ship_1", withInfo: false))[0].Info);
+            Assert.Empty(await store.Backups("7/Nothing_9", withInfo: true));
+            Assert.Equal(new long[] { 1, 2 }, (await store.GridsOf(8)).OrderBy(id => id));
+            Assert.Empty(await store.GridsOf(99));
+            Assert.Equal(big, await store.Get("7/Ship_1/2026_12_05_11_00_00_b.sbc"));
+            Assert.Null(await store.Get("7/Ship_1/none.sbc"));
+        }
+
+        // After a root listing the folders and backups come from one snapshot of the index for a few
+        // seconds: the same answers, without a call per folder
+        var walked = new List<string>();
+        foreach (string owner in await shared.Folders(""))
+        foreach (string grid in await shared.Folders(owner))
+            walked.AddRange(
+                (await shared.Backups(owner + "/" + grid, withInfo: true)).Select(b =>
+                    b.Key + "#" + b.Info.GridId
+                )
+            );
+        Assert.Equal(
+            new[]
+            {
+                "7/Ship_1/2026_12_05_10_00_00_a.sbc#1",
+                "7/Ship_1/2026_12_05_11_00_00_b.sbc#1",
+                "8/Other_2/2026_12_05_12_00_00_c.sbc#2",
+            },
+            walked.OrderBy(k => k)
+        );
+        Assert.Equal(new long[] { 1, 2 }, (await shared.GridsOf(8)).OrderBy(id => id));
+
+        // The snapshot doesn't hide this node's own writes: the retention counts a backup right
+        // after it was stored
+        Assert.True(
+            await shared.Put("8/Other_2/2026_12_05_13_00_00_d.sbc", new byte[] { 1 }, null)
+        );
+        Assert.Equal(2, (await shared.Backups("8/Other_2", withInfo: false)).Count);
+        await shared.Delete("8/Other_2/2026_12_05_13_00_00_d.sbc");
+        Assert.Single(await shared.Backups("8/Other_2", withInfo: false));
+
+        // A delete takes the side file and the binary copy an older version's load left
+        File.WriteAllText(
+            Path.Combine(root, "7", "Ship_1", "2026_12_05_10_00_00_a.sbcB5"),
+            "cache"
+        );
+        await shared.Delete("7/Ship_1/2026_12_05_10_00_00_a.sbc");
+        await shared.Delete("7/Ship_1/2026_12_05_10_00_00_a.sbc");
+        Assert.Equal(
+            new[] { "2026_12_05_11_00_00_b.json", "2026_12_05_11_00_00_b.sbc" },
+            Directory
+                .GetFiles(Path.Combine(root, "7", "Ship_1"))
+                .Select(Path.GetFileName)
+                .OrderBy(n => n)
+        );
+        await Assert.ThrowsAsync<ArgumentException>(() => shared.Get("../escape.sbc"));
+    }
+
+    private sealed class Loss
+    {
+        public long GridId { get; set; }
+    }
+
+    [Fact]
+    public async Task RecordsAndTheSweep()
+    {
+        var shared = Shared;
+        await shared.Put("7/Ship_1/old.sbc", Bytes("<old/>"), Info(1, 7));
+        await shared.Put("7/Ship_1/new.sbc", Bytes("<new/>"), Info(1, 7));
+        foreach (int n in new[] { 1, 2, 3 })
+            await shared.PutRecord("losses", "loss-" + n, new Loss { GridId = n });
+        await shared.PutRecord("restored", "r-1", new Loss { GridId = 9 });
+        Assert.Equal(
+            new long[] { 1, 2, 3 },
+            (await shared.Records<Loss>("losses")).Select(l => l.GridId).OrderBy(id => id)
+        );
+        Assert.Single(await shared.Records<Loss>("restored"));
+        await Assert.ThrowsAsync<ArgumentException>(() => shared.Records<Loss>("other"));
+
+        var past = DateTime.UtcNow.AddDays(-30);
+        string grid = Path.Combine(root, "7", "Ship_1");
+        File.WriteAllText(Path.Combine(grid, "old.sbcB5"), "cache");
+        foreach (string name in new[] { "old.sbc", "old.json", "old.sbcB5" })
+            File.SetLastWriteTimeUtc(Path.Combine(grid, name), past);
+        File.SetLastWriteTimeUtc(Path.Combine(root, ".losses", "loss-2.json"), past);
+        // What a file store's unfinished write may have left is not a backup
+        Directory.CreateDirectory(Path.Combine(grid, ".pending"));
+        File.WriteAllText(Path.Combine(grid, ".pending", "x.sbc"), "half");
+        File.SetLastWriteTimeUtc(Path.Combine(grid, ".pending", "x.sbc"), past);
+
+        Assert.Equal(1, await shared.Sweep(DateTime.UtcNow.AddDays(-10)));
+        Assert.Equal(
+            new[] { ".pending", "new.json", "new.sbc" },
+            Directory.GetFileSystemEntries(grid).Select(Path.GetFileName).OrderBy(n => n)
+        );
+        Assert.Equal(
+            new long[] { 1, 3 },
+            (await shared.Records<Loss>("losses")).Select(l => l.GridId).OrderBy(id => id)
+        );
+        Assert.True(
+            File.Exists(Path.Combine(root, ".owners", "7", "1")),
+            "the index keeps its markers"
+        );
+        Assert.Equal(0, await shared.Sweep(DateTime.UtcNow.AddDays(-10)));
+    }
+
+    [Fact]
+    public async Task TheServicesStoreQueuesAndSends()
+    {
+        Assert.True(await Queue.Put("7/Ship_1/a.sbc", Bytes("<one/>"), Info(1, 7)));
+        await Queue.PutRecord("losses", "loss-1", new Loss { GridId = 1 });
+        await Until(() => Queue.Pending.Count == 0, "the queue to drain");
+        Assert.Equal("<one/>", File.ReadAllText(Path.Combine(root, "7", "Ship_1", "a.sbc")));
+        Assert.Single(await Queue.Records<Loss>("losses"));
+        Assert.Empty(Directory.GetDirectories(rig.Sub("node-data", "GridBackupsUploadQueue")));
+        Assert.Equal("storage service test, GridBackups", Queue.Location);
+    }
+
+    // A store that can be cut off, as the storage service across a region link
+    private sealed class Flaky : IGridBackupStore
+    {
+        public volatile bool Down;
+        public readonly List<string> Puts = new();
+        public readonly List<string> Records_ = new();
+        public string Location => "flaky";
+
+        private void Reach()
+        {
+            if (Down)
+                throw new IOException("Backup storage failed (write: Unavailable)");
+        }
+
+        public Task<bool> Put(string key, byte[] backup, BackupInfo info)
+        {
+            Reach();
+            lock (Puts)
+            {
+                if (Puts.Contains(key))
+                    return Task.FromResult(false);
+                Puts.Add(key);
+            }
+            return Task.FromResult(true);
+        }
+
+        public Task PutRecord(string kind, string name, object record)
+        {
+            Reach();
+            lock (Puts)
+                Records_.Add(kind + "/" + name + "=" + Json.Write(record));
+            return Task.CompletedTask;
+        }
+
+        public Task<byte[]> Get(string key) => throw new NotSupportedException();
+
+        public Task Delete(string key) => throw new NotSupportedException();
+
+        public Task<IReadOnlyList<string>> Folders(string folder) =>
+            throw new NotSupportedException();
+
+        public Task<IReadOnlyList<BackupEntry>> Backups(string folder, bool withInfo) =>
+            throw new NotSupportedException();
+
+        public Task<IReadOnlyList<long>> GridsOf(long identityId) =>
+            throw new NotSupportedException();
+
+        public Task<IReadOnlyList<T>> Records<T>(string kind)
+            where T : class => throw new NotSupportedException();
+
+        public Task<int> Sweep(DateTime cutoff) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task AStoppingNodeSendsItsQueueWithoutWaitingForTheNextRetry()
+    {
+        var inner = new Flaky { Down = true };
+        var log = new List<string>();
+        // A retry far away: only the flush can send in time
+        var queue = new QueuedGridBackupStore(
+            inner,
+            rig.Sub("stop-queue"),
+            () => 1_000_000,
+            (line, _) =>
+            {
+                lock (log)
+                    log.Add(line);
+            },
+            TimeSpan.FromMinutes(5)
+        );
+        Assert.True(await queue.Put("7/Ship_1/a.sbc", new byte[10], Info(1, 7)));
+        await Until(() => log.Any(line => line.Contains("not reachable")), "the queue to notice");
+
+        // Storage still down: the stop gives up after its limit and the write stays on disk
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        Assert.False(queue.Flush(TimeSpan.FromMilliseconds(300)));
+        Assert.InRange(watch.ElapsedMilliseconds, 250, 3000);
+        Assert.Equal(1, queue.Pending.Count);
+
+        inner.Down = false;
+        watch.Restart();
+        Assert.True(queue.Flush(TimeSpan.FromSeconds(10)));
+        Assert.True(watch.ElapsedMilliseconds < 3000, "the flush tries at once");
+        Assert.Equal(new[] { "7/Ship_1/a.sbc" }, inner.Puts);
+        queue.Dispose();
+    }
+
+    private QueuedGridBackupStore NewQueue(
+        Flaky inner,
+        string folder,
+        long max,
+        List<string> log,
+        List<string> uploaded
+    )
+    {
+        var queue = new QueuedGridBackupStore(
+            inner,
+            folder,
+            () => max,
+            (line, _) =>
+            {
+                lock (log)
+                    log.Add(line);
+            },
+            TimeSpan.FromMilliseconds(50)
+        );
+        queue.BackupUploaded += key =>
+        {
+            lock (uploaded)
+                uploaded.Add(key);
+        };
+        return queue;
+    }
+
+    [Fact]
+    public async Task BackupsTakenWhileTheStorageIsDownSurviveARestartAndArriveInOrder()
+    {
+        var inner = new Flaky { Down = true };
+        var log = new List<string>();
+        var uploaded = new List<string>();
+        string folder = rig.Sub("queue");
+        var payload = new byte[300_000];
+
+        var queue = NewQueue(inner, folder, 1_000_000, log, uploaded);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        Assert.True(await queue.Put("7/Ship_1/a.sbc", payload, Info(1, 7)));
+        Assert.True(await queue.Put("7/Ship_1/b.sbc", payload, Info(1, 7)));
+        await queue.PutRecord("losses", "loss-1", new Loss { GridId = 1 });
+        Assert.True(await queue.Put("7/Ship_1/c.sbc", payload, Info(1, 7)));
+        Assert.True(watch.ElapsedMilliseconds < 1000, "a put does not wait for the storage");
+        // The bound: a fourth backup does not fit, and nothing of it stays behind
+        var full = await Assert.ThrowsAsync<IOException>(() =>
+            queue.Put("7/Ship_1/d.sbc", payload, Info(1, 7))
+        );
+        Assert.Contains("queue is full", full.Message);
+        Assert.Equal(4, queue.Pending.Count);
+        Assert.InRange(queue.Pending.Bytes, 900_000, 1_000_000);
+        await Until(() => log.Any(line => line.Contains("not reachable")), "the queue to notice");
+        Assert.Empty(inner.Puts);
+
+        // The node stops and starts again: a new queue on the same folder, with a write a stop cut short
+        queue.Dispose();
+        Directory.CreateDirectory(Path.Combine(folder, ".tmp-half"));
+        File.WriteAllText(Path.Combine(folder, ".tmp-half", "data.bin"), "half");
+        queue = NewQueue(inner, folder, 1_000_000, log, uploaded);
+        Assert.Equal(4, queue.Pending.Count);
+        Assert.False(Directory.Exists(Path.Combine(folder, ".tmp-half")));
+        Assert.Contains(log, line => line.Contains("4 left from before"));
+
+        // The link is back, after the restarted queue has found it down too
+        await Until(
+            () => log.Count(line => line.Contains("not reachable")) == 2,
+            "the second notice"
+        );
+        inner.Down = false;
+        await Until(() => queue.Pending.Count == 0, "the queue to drain");
+        Assert.Equal(new[] { "7/Ship_1/a.sbc", "7/Ship_1/b.sbc", "7/Ship_1/c.sbc" }, inner.Puts);
+        Assert.Equal(new[] { "7/Ship_1/a.sbc", "7/Ship_1/b.sbc", "7/Ship_1/c.sbc" }, uploaded);
+        Assert.Equal(new[] { "losses/loss-1={\"gridId\":1}" }, inner.Records_);
+        Assert.Equal(0, queue.Pending.Bytes);
+        Assert.Empty(Directory.GetDirectories(folder));
+        // Said once by each start of the node, not once per try
+        Assert.Equal(2, log.Count(line => line.Contains("not reachable")));
+        Assert.Contains(log, line => line.Contains("all sent"));
+
+        // A backup whose upload had landed before its answer was lost is sent again and is not an error
+        Assert.True(await queue.Put("7/Ship_1/a.sbc", payload, Info(1, 7)));
+        await Until(() => queue.Pending.Count == 0, "the repeat to drain");
+        Assert.Equal(3, inner.Puts.Count);
+        queue.Dispose();
+    }
+}
