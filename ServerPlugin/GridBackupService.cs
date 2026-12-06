@@ -44,21 +44,70 @@ public sealed partial class GridBackupService
 
     private GridBackupsConfig Config => plugin.Config;
 
+    // The backup root by folder name: resolved, and its folder made, once. In a cluster it is in the
+    // shared directory, which can be a network mount where each file call takes round trips.
+    private readonly object rootLock = new object();
+    private (string Folder, bool Quasar, string Path) root;
+
     public string BackupRoot
     {
         get
         {
-            var root =
-                PluginCluster.IsClusterProcess ? PluginStorage.GetSharedDirectory(PluginId)
-                : Config.UseQuasarConfigFolder ? ResolveQuasarConfigRoot()
-                : MyFileSystem.UserDataPath;
-
             var folder = SanitizeSegment(Config.BackupFolderName, "GridBackups");
-            var path = Path.Combine(root, folder);
-            Directory.CreateDirectory(path);
-            return path;
+            lock (rootLock)
+            {
+                var quasar = Config.UseQuasarConfigFolder;
+                if (root.Folder == folder && root.Quasar == quasar && root.Path != null)
+                    return root.Path;
+                var parent =
+                    PluginCluster.IsClusterProcess ? PluginStorage.GetSharedDirectory(PluginId)
+                    : quasar ? ResolveQuasarConfigRoot()
+                    : MyFileSystem.UserDataPath;
+                var path = Path.Combine(parent, folder);
+                Directory.CreateDirectory(path);
+                root = (folder, quasar, path);
+                return path;
+            }
         }
     }
+
+    private IGridBackupStore store;
+
+    /// <summary>The store at the backup root; a new one when the root changes</summary>
+    public IGridBackupStore Store
+    {
+        get
+        {
+            var path = BackupRoot;
+            lock (rootLock)
+            {
+                if (store?.Location != path)
+                    store = new FileGridBackupStore(path);
+                return store;
+            }
+        }
+    }
+
+    // Blocks a worker on a store call; never called on the game thread
+    internal static T Wait<T>(Task<T> task) => task.GetAwaiter().GetResult();
+
+    internal static void Wait(Task task) => task.GetAwaiter().GetResult();
+
+    // The process that deletes backups past DeleteBackupsOlderThanDays. In a cluster with a Gateway
+    // that is the World Authority alone, which runs next to the shared storage, rather than every node
+    // walking every backup of the cluster each hour. Nodes that only share a storage root have no
+    // World Authority, so each of them sweeps, as before.
+    private static readonly Lazy<bool> Sweeper = new Lazy<bool>(SweepsHere);
+
+    internal static bool SweepsHere() =>
+        string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CLUSTER_GATEWAY_REGISTRY"))
+        || string.Equals(
+            Environment.GetEnvironmentVariable("CLUSTER_NODE_ROLE"),
+            "WA",
+            StringComparison.OrdinalIgnoreCase
+        );
+
+    private int sweeping;
 
     public void Update()
     {
@@ -73,6 +122,27 @@ public sealed partial class GridBackupService
         }
 
         var now = DateTime.UtcNow;
+        if (
+            (now - lastCleanupUtc).TotalHours >= 1
+            && Sweeper.Value
+            && Interlocked.CompareExchange(ref sweeping, 1, 0) == 0
+        )
+            Task.Run(() =>
+            {
+                try
+                {
+                    CleanupOldBackupsIfDue();
+                }
+                catch (Exception ex)
+                {
+                    plugin.Log.Error("Deleting old backups failed", ex);
+                }
+                finally
+                {
+                    Volatile.Write(ref sweeping, 0);
+                }
+            });
+
         if (now < nextScanUtc)
             return;
 
@@ -317,68 +387,75 @@ public sealed partial class GridBackupService
             var gridName = string.IsNullOrWhiteSpace(biggest.DisplayName)
                 ? "Grid"
                 : biggest.DisplayName;
-            var pathForPlayer = CreatePathForPlayer(BackupRoot, ownerIdentity);
-            var pathForGrid = CreatePathForGrid(pathForPlayer, gridName, primaryEntityId);
-            Directory.CreateDirectory(pathForGrid);
+            var store = Store;
+            var gridFolder =
+                PlayerFolderName(ownerIdentity) + "/" + GridFolderName(gridName, primaryEntityId);
 
-            string filePath;
-            lock (gridLocks.GetOrAdd(pathForGrid, _ => new object()))
-                using (AcquireGridLock(pathForGrid))
+            string key;
+            // One backup of a grid at a time: in this process, and with the file backend across the
+            // processes that share the directory, so the minimum delay and the retention count hold when
+            // two of them back up the same grid.
+            lock (gridLocks.GetOrAdd(gridFolder, _ => new object()))
+            {
+                using var folderLock = (store as FileGridBackupStore)?.LockGrid(gridFolder);
+                var existing = Wait(store.Backups(gridFolder, withInfo: false));
+                if (PluginCluster.IsClusterProcess)
                 {
-                    if (PluginCluster.IsClusterProcess)
-                    {
-                        var latest = new DirectoryInfo(pathForGrid)
-                            .GetFiles("*.sbc", SearchOption.TopDirectoryOnly)
-                            .Where(file =>
-                                !file.Name.StartsWith(
-                                    DailyPrefix + "_",
-                                    StringComparison.OrdinalIgnoreCase
-                                )
+                    var latest = existing
+                        .Where(entry =>
+                            !entry.Name.StartsWith(
+                                DailyPrefix + "_",
+                                StringComparison.OrdinalIgnoreCase
                             )
-                            .Select(file => file.LastWriteTimeUtc)
-                            .DefaultIfEmpty(DateTime.MinValue)
-                            .Max();
-                        var elapsed = DateTime.UtcNow - latest;
-                        if (
-                            reason == BackupReason.MaxTime
-                                ? Config.MaxMinutesSinceLastSave > 0
-                                    && elapsed.TotalMinutes < Config.MaxMinutesSinceLastSave
-                                : respectMinDelay
-                                    && Config.MinMinutesSinceLastSave > 0
-                                    && elapsed.TotalMinutes < Config.MinMinutesSinceLastSave
                         )
-                            return false;
-                    }
-
-                    var now = DateTime.Now;
-                    // Before SaveGrid, which drops the owners unless they are kept
-                    var info = DescribeBuilders(builders, DateTime.UtcNow);
-                    info.Node = NodeId;
-                    info.Reason = reason.ToString();
-                    if (Config.NumberOfDailyBackupSaves > 0)
-                    {
-                        var dailyPath = Path.Combine(
-                            pathForGrid,
-                            $"{DailyPrefix}_{now:yyyy_MM_dd}.sbc"
-                        );
-                        if (!File.Exists(dailyPath) && SaveGrid(dailyPath, gridName, builders))
-                            WriteIndex(dailyPath, info);
-                    }
-
-                    var name = PluginCluster.IsClusterProcess
-                        ? $"{now:yyyy_MM_dd_HH_mm_ss}_{Guid.NewGuid():N}"
-                        : $"{now:yyyy_MM_dd_HH_mm_ss}";
-                    filePath = Path.Combine(pathForGrid, name + ".sbc");
-                    // A second backup within the same second, under the grid lock
-                    for (var n = 2; File.Exists(filePath); n++)
-                        filePath = Path.Combine(pathForGrid, $"{name}_{n}.sbc");
-                    if (!SaveGrid(filePath, gridName, builders))
+                        .Select(entry => entry.WrittenUtc)
+                        .DefaultIfEmpty(DateTime.MinValue)
+                        .Max();
+                    var elapsed = DateTime.UtcNow - latest;
+                    if (
+                        reason == BackupReason.MaxTime
+                            ? Config.MaxMinutesSinceLastSave > 0
+                                && elapsed.TotalMinutes < Config.MaxMinutesSinceLastSave
+                            : respectMinDelay
+                                && Config.MinMinutesSinceLastSave > 0
+                                && elapsed.TotalMinutes < Config.MinMinutesSinceLastSave
+                    )
                         return false;
-                    WriteIndex(filePath, info);
-
-                    CleanUpDirectory(pathForGrid);
                 }
-            CleanupOldBackupsIfDue();
+
+                var now = DateTime.Now;
+                // Before Serialize, which drops the owners unless they are kept
+                var info = DescribeBuilders(builders, DateTime.UtcNow);
+                info.Node = NodeId;
+                info.Reason = reason.ToString();
+                var bytes = Serialize(gridName, builders);
+                if (bytes == null)
+                    return false;
+
+                var taken = new HashSet<string>(
+                    existing.Select(entry => entry.Name),
+                    StringComparer.OrdinalIgnoreCase
+                );
+                if (Config.NumberOfDailyBackupSaves > 0)
+                {
+                    var daily = $"{DailyPrefix}_{now:yyyy_MM_dd}.sbc";
+                    if (!taken.Contains(daily))
+                        Wait(store.Put(gridFolder + "/" + daily, bytes, info));
+                }
+
+                var name = PluginCluster.IsClusterProcess
+                    ? $"{now:yyyy_MM_dd_HH_mm_ss}_{Guid.NewGuid():N}"
+                    : $"{now:yyyy_MM_dd_HH_mm_ss}";
+                var file = name + ".sbc";
+                // A second backup within the same second
+                for (var n = 2; taken.Contains(file); n++)
+                    file = $"{name}_{n}.sbc";
+                key = gridFolder + "/" + file;
+                if (!Wait(store.Put(key, bytes, info)))
+                    return false;
+
+                CleanUpDirectory(store, gridFolder);
+            }
 
             var backupUtc = DateTime.UtcNow;
             var blockCount = builders.Sum(g => g.CubeBlocks?.Count ?? 0);
@@ -391,7 +468,7 @@ public sealed partial class GridBackupService
                 };
             }
 
-            plugin.Log.Info("Grid backup saved", new { filePath, reason = reason.ToString() });
+            plugin.Log.Info("Grid backup saved", new { key, reason = reason.ToString() });
             return true;
         }
         catch (Exception ex)
@@ -506,11 +583,7 @@ public sealed partial class GridBackupService
         );
     }
 
-    private bool SaveGrid(
-        string filePath,
-        string gridName,
-        IReadOnlyList<MyObjectBuilder_CubeGrid> builders
-    )
+    private byte[] Serialize(string gridName, IReadOnlyList<MyObjectBuilder_CubeGrid> builders)
     {
         var definition =
             MyObjectBuilderSerializerKeen.CreateNewObject<MyObjectBuilder_ShipBlueprintDefinition>();
@@ -539,64 +612,13 @@ public sealed partial class GridBackupService
             MyObjectBuilderSerializerKeen.CreateNewObject<MyObjectBuilder_Definitions>();
         definitions.ShipBlueprints = new[] { definition };
 
-        var directory = Path.GetDirectoryName(filePath);
-        Directory.CreateDirectory(directory);
-        var pending = Path.Combine(directory, ".pending");
-        Directory.CreateDirectory(pending);
-        var temporary = Path.Combine(pending, Guid.NewGuid().ToString("N") + ".sbc");
-        try
-        {
-            if (!MyObjectBuilderSerializerKeen.SerializeXML(temporary, false, definitions))
-                return false;
-            try
-            {
-                File.Move(temporary, filePath);
-            }
-            catch (IOException) when (File.Exists(filePath))
-            {
-                return false;
-            }
-            return true;
-        }
-        finally
-        {
-            if (File.Exists(temporary))
-                File.Delete(temporary);
-        }
+        using var stream = new MemoryStream();
+        return MyObjectBuilderSerializerKeen.SerializeXML(stream, definitions)
+            ? stream.ToArray()
+            : null;
     }
 
-    private static FileStream AcquireGridLock(string directory)
-    {
-        var stream = new FileStream(
-            Path.Combine(directory, ".backup.lock"),
-            FileMode.OpenOrCreate,
-            FileAccess.ReadWrite,
-            FileShare.ReadWrite
-        );
-        var wait = Stopwatch.StartNew();
-        try
-        {
-            while (true)
-            {
-                try
-                {
-                    stream.Lock(0, 1);
-                    return stream;
-                }
-                catch (IOException) when (wait.Elapsed < TimeSpan.FromSeconds(5))
-                {
-                    Thread.Sleep(25);
-                }
-            }
-        }
-        catch
-        {
-            stream.Dispose();
-            throw;
-        }
-    }
-
-    private string CreatePathForPlayer(string root, long playerId)
+    private string PlayerFolderName(long playerId)
     {
         string folderName;
         if (Config.UseSteamId && playerId != 0 && MySession.Static?.Players != null)
@@ -617,37 +639,29 @@ public sealed partial class GridBackupService
             folderName = $"{name}_{folderName}";
         }
 
-        return Path.Combine(root, folderName);
+        return folderName;
     }
 
-    private static string CreatePathForGrid(string playerPath, string gridName, long entityId) =>
-        Path.Combine(playerPath, $"{SanitizeSegment(gridName, "Grid")}_{entityId}");
+    private static string GridFolderName(string gridName, long entityId) =>
+        $"{SanitizeSegment(gridName, "Grid")}_{entityId}";
 
     private static long GetOwnerIdentityId(MyCubeGrid grid) =>
         grid.BigOwners != null && grid.BigOwners.Count > 0 ? grid.BigOwners[0] : 0;
 
-    private void CleanUpDirectory(string pathForGrid)
+    private void CleanUpDirectory(IGridBackupStore store, string gridFolder)
     {
-        var files = new DirectoryInfo(pathForGrid)
-            .GetFiles("*.sbc", SearchOption.TopDirectoryOnly)
-            .OrderByDescending(file => file.LastWriteTimeUtc)
-            .ToList();
-
         var normalCount = 0;
         var dailyCount = 0;
 
-        foreach (var file in files)
+        foreach (var entry in Wait(store.Backups(gridFolder, withInfo: false)))
         {
-            var isDaily = file.Name.StartsWith(DailyPrefix, StringComparison.OrdinalIgnoreCase);
-            if (isDaily)
-            {
-                if (dailyCount++ >= Config.NumberOfDailyBackupSaves)
-                    DeleteBackupFile(file);
-            }
-            else if (normalCount++ >= Config.NumberOfBackupSaves)
-            {
-                DeleteBackupFile(file);
-            }
+            var isDaily = entry.Name.StartsWith(DailyPrefix, StringComparison.OrdinalIgnoreCase);
+            if (
+                isDaily
+                    ? dailyCount++ >= Config.NumberOfDailyBackupSaves
+                    : normalCount++ >= Config.NumberOfBackupSaves
+            )
+                Wait(store.Delete(entry.Key));
         }
     }
 
@@ -661,45 +675,9 @@ public sealed partial class GridBackupService
             return;
 
         lastCleanupUtc = now;
-        var cutoff = now.AddDays(-Config.DeleteBackupsOlderThanDays);
-
-        foreach (
-            var file in new DirectoryInfo(BackupRoot).GetFiles("*.sbc", SearchOption.AllDirectories)
-        )
-        {
-            if (file.Directory?.Name == ".pending")
-                continue;
-            try
-            {
-                var directory = file.DirectoryName;
-                lock (gridLocks.GetOrAdd(directory, _ => new object()))
-                    using (AcquireGridLock(directory))
-                        if (file.Exists && file.LastWriteTimeUtc < cutoff)
-                            DeleteBackupFile(file);
-            }
-            catch (Exception ex)
-            {
-                plugin.Log.Warning(
-                    "Failed deleting old backup",
-                    new { file = file.FullName, error = ex.Message }
-                );
-            }
-        }
-
-        // The loss log and the restore records follow the backups' retention
-        foreach (var folder in new[] { LossesFolder, RestoredFolder })
-        {
-            var dir = new DirectoryInfo(Path.Combine(BackupRoot, folder));
-            if (!dir.Exists)
-                continue;
-            foreach (var file in dir.GetFiles("*.json"))
-                try
-                {
-                    if (file.LastWriteTimeUtc < cutoff)
-                        file.Delete();
-                }
-                catch (IOException) { }
-        }
+        var deleted = Wait(Store.Sweep(now.AddDays(-Config.DeleteBackupsOlderThanDays)));
+        if (deleted != 0)
+            plugin.Log.Info("Old backups deleted", new { deleted });
     }
 
     private string ResolveQuasarConfigRoot()

@@ -95,7 +95,7 @@ public sealed partial class CompanionOperations
         {
             var mine = OwnBackups(gridId, dirs, player);
             var newest = mine.FirstOrDefault();
-            var info = newest == null ? null : GridBackupService.Details(newest);
+            var info = newest == null ? null : Backups.Details(newest);
             if (info == null)
                 continue;
 
@@ -135,7 +135,7 @@ public sealed partial class CompanionOperations
         if (mine.Count == 0)
             throw new CompanionError("The player is a big owner in no backup of this grid.");
 
-        var backups = mine.Select(b => (Backup: b, Info: GridBackupService.Details(b)))
+        var backups = mine.Select(b => (Backup: b, Info: Backups.Details(b)))
             .Where(b => b.Info != null)
             .ToList();
         var newest = backups.First().Info;
@@ -183,7 +183,7 @@ public sealed partial class CompanionOperations
     // The backups of a grid the player is a big owner in, newest first
     private List<StoredBackup> OwnBackups(
         long gridId,
-        Dictionary<long, List<DirectoryInfo>> dirs,
+        Dictionary<long, List<string>> dirs,
         Player player
     ) =>
         Backups

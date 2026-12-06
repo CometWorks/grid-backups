@@ -183,7 +183,7 @@ public sealed class IndexTests : IDisposable
         var older = Touch("2", "Original_500", "2026_11_04_10_00_00.sbc");
         File.SetLastWriteTimeUtc(older, DateTime.UtcNow.AddDays(-1));
         Json.WriteFile(
-            GridBackupService.SidecarPath(newer),
+            Path.ChangeExtension(newer, ".json"),
             new BackupInfo
             {
                 GridId = 500,
@@ -217,7 +217,7 @@ public sealed class IndexTests : IDisposable
         Touch("1", "Ship_500", "2026_11_05_10_00_00.json");
         Touch("1", "Ship_500", "2026_11_04_10_00_00.json");
 
-        rig.Call("CleanUpDirectory", Path.GetDirectoryName(keep));
+        rig.Call("CleanUpDirectory", rig.Service.Store, "1/Ship_500");
 
         Assert.Equal(
             new[] { "2026_11_05_10_00_00.json", "2026_11_05_10_00_00.sbc" },

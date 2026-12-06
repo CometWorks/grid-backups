@@ -91,7 +91,7 @@ public sealed partial class CompanionOperations
             return Refused("The player is not a big owner in the backup.", backup.BackupId);
 
         var builders =
-            GridBackupService.LoadBuilders(backup.File.FullName)
+            GridBackupService.LoadBuilders(await Backups.Store.Get(backup.BackupId))
             ?? throw new CompanionError("The backup file could not be read.");
         Prepare(builders, emptyInventories, placement == NearPlayerStation);
 
@@ -316,20 +316,16 @@ public sealed partial class CompanionOperations
 
     // --- records ----------------------------------------------------------------
 
-    private string RecordsFolder =>
-        Path.Combine(Backups.BackupRoot, GridBackupService.RestoredFolder);
-
     private void WriteRecord(RestoreRecord record)
     {
         try
         {
-            Directory.CreateDirectory(RecordsFolder);
-            Json.WriteFile(
-                Path.Combine(
-                    RecordsFolder,
-                    $"{record.TimeUtc:yyyyMMddHHmmssfff}_{record.GridId}_{Guid.NewGuid():N}.json"
-                ),
-                record
+            GridBackupService.Wait(
+                Backups.Store.PutRecord(
+                    "restored",
+                    $"{record.TimeUtc:yyyyMMddHHmmssfff}_{record.GridId}_{Guid.NewGuid():N}",
+                    record
+                )
             );
         }
         catch (Exception ex)
@@ -338,18 +334,12 @@ public sealed partial class CompanionOperations
         }
     }
 
-    private HashSet<long> RestoredIds()
-    {
-        var dir = new DirectoryInfo(RecordsFolder);
-        if (!dir.Exists)
-            return new HashSet<long>();
-        return new HashSet<long>(
-            dir.GetFiles("*.json")
-                .Select(f => Json.ReadFile<RestoreRecord>(f.FullName))
-                .Where(r => r != null)
+    private HashSet<long> RestoredIds() =>
+        new HashSet<long>(
+            GridBackupService
+                .Wait(Backups.Store.Records<RestoreRecord>("restored"))
                 .SelectMany(r => r.EntityIds)
         );
-    }
 
     // The undo of a restore: closes the listed grids that still exist
     private async Task<object> RemoveRestored(JObject payload)

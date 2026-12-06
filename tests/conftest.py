@@ -127,6 +127,8 @@ class Game:
 
     def grid_files(self, g: grids.Grid, daily=False):
         """The backups of a grid in its default folder, newest first"""
+        # The entry points other plugins call store on a worker
+        wait_idle(SERVER)
         folder = SERVER.backups / str(g.owner) / g.folder
         if not folder.exists():
             return []
@@ -137,8 +139,10 @@ class Game:
 
     def reason(self, path: Path) -> str:
         """Why the plugin wrote this backup, from its log line"""
-        full = str(SERVER.backups / path) if not path.is_absolute() else str(path)
-        pattern = re.escape(f'"filePath":{json.dumps(full)},"reason":"') + r'(\w+)"'
+        if path.is_absolute():
+            path = path.relative_to(SERVER.backups)
+        key = json.dumps(path.as_posix())
+        pattern = re.escape(f'"key":{key},"reason":"') + r'(\w+)"'
         self.probe("flush")
         found = re.findall(pattern, SERVER.game_log())
         return found[-1] if found else ""

@@ -48,6 +48,7 @@ public sealed class Rig : IDisposable
         "HOME",
         "CLUSTER_NODE_ID",
         "CLUSTER_GATEWAY_REGISTRY",
+        "CLUSTER_NODE_ROLE",
         PluginStorage.SharedRootVariable,
     };
 
@@ -192,6 +193,20 @@ public sealed class StorageTests : IDisposable
         // Whatever the standalone setting
         rig.Config.UseQuasarConfigFolder = false;
         Assert.Equal(expected, rig.Service.BackupRoot);
+    }
+
+    // SE-2279: with a Gateway only the World Authority walks the shared storage for old backups
+    [Theory]
+    [InlineData(null, null, true)]
+    [InlineData(null, "Regular", true)]
+    [InlineData("http://10.0.0.1:27100", null, false)]
+    [InlineData("http://10.0.0.1:27100", "Regular", false)]
+    [InlineData("http://10.0.0.1:27100", "WA", true)]
+    public void OldBackupsSweptByOneProcess(string gateway, string role, bool sweeps)
+    {
+        Environment.SetEnvironmentVariable("CLUSTER_GATEWAY_REGISTRY", gateway);
+        Environment.SetEnvironmentVariable("CLUSTER_NODE_ROLE", role);
+        Assert.Equal(sweeps, (bool)Rig.Call(typeof(GridBackupService), "SweepsHere"));
     }
 
     [Fact]
@@ -356,7 +371,11 @@ public sealed class FileTests : IDisposable
         }
         File("notes.txt", 100);
 
-        rig.Call("CleanUpDirectory", Grid);
+        rig.Call(
+            "CleanUpDirectory",
+            new FileGridBackupStore(Path.GetDirectoryName(Grid)),
+            Path.GetFileName(Grid)
+        );
 
         Assert.Equal(
             new[]
@@ -377,7 +396,11 @@ public sealed class FileTests : IDisposable
         rig.Config.NumberOfDailyBackupSaves = 0;
         File("daily_2026_01_01.sbc", 1);
         File("2026_01_01_00_00_00.sbc", 1);
-        rig.Call("CleanUpDirectory", Grid);
+        rig.Call(
+            "CleanUpDirectory",
+            new FileGridBackupStore(Path.GetDirectoryName(Grid)),
+            Path.GetFileName(Grid)
+        );
         Assert.Equal(new[] { "2026_01_01_00_00_00.sbc" }, Files());
     }
 
@@ -394,13 +417,7 @@ public sealed class FileTests : IDisposable
     public void GridNameMatching(string folder, string pattern, bool matches) =>
         Assert.Equal(
             matches,
-            (bool)
-                Rig.Call(
-                    typeof(GridBackupService),
-                    "MatchesGrid",
-                    new DirectoryInfo(folder),
-                    pattern
-                )
+            (bool)Rig.Call(typeof(GridBackupService), "MatchesGrid", folder, pattern)
         );
 
     [Theory]
@@ -422,4 +439,99 @@ public sealed class FileTests : IDisposable
             new string('x', 120),
             Rig.Call(typeof(GridBackupService), "SanitizeSegment", new string('x', 200), "Grid")
         );
+}
+
+// SE-2279: the file backend of IGridBackupStore, the interface the cluster's storage service implements too
+public sealed class FileStoreTests : IDisposable
+{
+    private readonly string root = Path.Combine(
+        Path.GetTempPath(),
+        "gb-store-" + Guid.NewGuid().ToString("N")
+    );
+
+    public void Dispose()
+    {
+        if (Directory.Exists(root))
+            Directory.Delete(root, true);
+    }
+
+    private static BackupInfo Info(long gridId, params long[] owners) =>
+        new BackupInfo
+        {
+            GridId = gridId,
+            Name = "Ship",
+            OwnerIdentityIds = owners.ToList(),
+            TakenUtc = DateTime.UtcNow,
+        };
+
+    [Fact]
+    public void PutGetListDelete()
+    {
+        var store = new FileGridBackupStore(root);
+        const string key = "Owner_1/Ship_42/2026_12_05_06_00_00.sbc";
+        Assert.True(store.Put(key, new byte[] { 1, 2, 3 }, Info(42, 1, 2)).Result);
+        Assert.False(store.Put(key, new byte[] { 9 }, Info(42, 1)).Result);
+        Assert.Equal(new byte[] { 1, 2, 3 }, store.Get(key).Result);
+
+        Assert.Equal(new[] { "Owner_1" }, store.Folders("").Result);
+        Assert.Equal(new[] { "Ship_42" }, store.Folders("Owner_1").Result);
+        var entry = Assert.Single(store.Backups("Owner_1/Ship_42", withInfo: true).Result);
+        Assert.Equal(key, entry.Key);
+        Assert.Equal(3, entry.Bytes);
+        Assert.Equal(new long[] { 1, 2 }, entry.Info.OwnerIdentityIds);
+        Assert.Null(Assert.Single(store.Backups("Owner_1/Ship_42", withInfo: false).Result).Info);
+
+        // The owner index finds the grid for each big owner
+        Assert.Equal(new long[] { 42 }, store.GridsOf(2).Result);
+        Assert.Empty(store.GridsOf(3).Result);
+
+        store.Delete(key).Wait();
+        store.Delete(key).Wait();
+        Assert.Null(store.Get(key).Result);
+        Assert.Empty(store.Backups("Owner_1/Ship_42", withInfo: true).Result);
+    }
+
+    [Theory]
+    [InlineData("../escape.sbc")]
+    [InlineData("Owner//x.sbc")]
+    [InlineData("Owner/./x.sbc")]
+    public void KeysStayInTheRoot(string key)
+    {
+        var store = new FileGridBackupStore(root);
+        Assert.Throws<ArgumentException>(() => store.Get(key).Result);
+    }
+
+    [Fact]
+    public void RecordsAndSweep()
+    {
+        var store = new FileGridBackupStore(root);
+        store.PutRecord("losses", "a", new LossEntry { GridId = 7 }).Wait();
+        store
+            .PutRecord("restored", "b", new CompanionOperations.RestoreRecord { GridId = 8 })
+            .Wait();
+        Assert.Equal(7, Assert.Single(store.Records<LossEntry>("losses").Result).GridId);
+        Assert.Equal(
+            8,
+            Assert
+                .Single(store.Records<CompanionOperations.RestoreRecord>("restored").Result)
+                .GridId
+        );
+
+        store.Put("O/G_1/old.sbc", new byte[] { 1 }, Info(1, 1)).Wait();
+        store.Put("O/G_1/new.sbc", new byte[] { 1 }, Info(1, 1)).Wait();
+        var old = Path.Combine(root, "O", "G_1", "old.sbc");
+        File.SetLastWriteTimeUtc(old, DateTime.UtcNow.AddDays(-10));
+        foreach (var record in Directory.GetFiles(root, "*.json", SearchOption.AllDirectories))
+            if (record.Contains(".losses"))
+                File.SetLastWriteTimeUtc(record, DateTime.UtcNow.AddDays(-10));
+
+        Assert.Equal(1, store.Sweep(DateTime.UtcNow.AddDays(-5)).Result);
+        Assert.Equal(
+            new[] { "O/G_1/new.sbc" },
+            store.Backups("O/G_1", withInfo: false).Result.Select(e => e.Key)
+        );
+        Assert.False(File.Exists(Path.ChangeExtension(old, ".json")));
+        Assert.Empty(store.Records<LossEntry>("losses").Result);
+        Assert.Single(store.Records<CompanionOperations.RestoreRecord>("restored").Result);
+    }
 }

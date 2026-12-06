@@ -29,14 +29,14 @@ public sealed class BackupInfo
     public string Reason { get; set; }
 }
 
-// One backup file on disk and what is known about it
+// One backup in the store and what is known about it
 public sealed class StoredBackup
 {
-    public FileInfo File { get; set; }
-
-    // Its path below the backup root, '/' separated: the backupId of the
-    // companion operations
+    // Its key in the store, the path below the backup root: the backupId of
+    // the companion operations
     public string BackupId { get; set; }
+
+    public DateTime WrittenUtc { get; set; }
 
     // From the side file; null for backups taken before the index existed
     public BackupInfo Info { get; set; }
@@ -45,26 +45,22 @@ public sealed class StoredBackup
     // backups have
     public long FolderOwner { get; set; }
 
-    public DateTime TakenUtc => Info?.TakenUtc ?? File.LastWriteTimeUtc;
+    public DateTime TakenUtc => Info?.TakenUtc ?? WrittenUtc;
 
     public IReadOnlyList<long> Owners =>
         Info?.OwnerIdentityIds
         ?? (FolderOwner != 0 ? new List<long> { FolderOwner } : new List<long>());
 }
 
-// The backup index: a side file per backup with its big owners and size, and
-// an owner marker <root>/.owners/<identityId>/<gridId> for every big owner,
-// so a grid is found for any of its big owners, not only the one whose
-// folder holds it. Backups taken before keep their owner folder as their
-// only owner.
+// The backup index, in the store: a side file per backup with its big owners
+// and size, and the owner index, so a grid is found for any of its big
+// owners, not only the one whose folder holds it. Backups taken before keep
+// their owner folder as their only owner. Every method here reads the store
+// and runs on a worker.
 public sealed partial class GridBackupService
 {
-    private const string OwnersFolder = ".owners";
     internal const string LossesFolder = ".losses";
     internal const string RestoredFolder = ".restored";
-
-    public static string SidecarPath(string backupPath) =>
-        Path.ChangeExtension(backupPath, ".json");
 
     // Needs no game thread: definitions and identities are only read
     public static BackupInfo DescribeBuilders(
@@ -115,103 +111,65 @@ public sealed partial class GridBackupService
         return pcu;
     }
 
-    private void WriteIndex(string backupPath, BackupInfo info)
-    {
-        Json.WriteFile(SidecarPath(backupPath), info);
-
-        foreach (var owner in info.OwnerIdentityIds)
-        {
-            var folder = Path.Combine(BackupRoot, OwnersFolder, owner.ToString());
-            var marker = Path.Combine(folder, info.GridId.ToString());
-            if (File.Exists(marker))
-                continue;
-            Directory.CreateDirectory(folder);
-            File.WriteAllText(marker, string.Empty);
-        }
-    }
-
-    private static void DeleteBackupFile(FileInfo file)
-    {
-        file.Delete();
-        var sidecar = SidecarPath(file.FullName);
-        if (File.Exists(sidecar))
-            File.Delete(sidecar);
-    }
-
     // Every grid folder of every owner folder, by grid id: a grid has more
     // than one when it was renamed or its first big owner changed
-    public Dictionary<long, List<DirectoryInfo>> GridDirectories()
+    public Dictionary<long, List<string>> GridDirectories()
     {
-        var result = new Dictionary<long, List<DirectoryInfo>>();
-        foreach (var owner in new DirectoryInfo(BackupRoot).GetDirectories())
+        var store = Store;
+        var result = new Dictionary<long, List<string>>();
+        foreach (var owner in Wait(store.Folders("")))
         {
-            if (owner.Name.StartsWith("."))
-                continue;
-            foreach (var grid in owner.GetDirectories())
+            foreach (var grid in Wait(store.Folders(owner)))
             {
-                var id = TrailingNumber(grid.Name);
+                var id = TrailingNumber(grid);
                 if (id == 0)
                     continue;
                 if (!result.TryGetValue(id, out var list))
-                    result[id] = list = new List<DirectoryInfo>();
-                list.Add(grid);
+                    result[id] = list = new List<string>();
+                list.Add(owner + "/" + grid);
             }
         }
 
         return result;
     }
 
-    // Grid ids any of these identities owns or owned in a backup: their
-    // owner markers and their owner folders
+    // Grid ids any of these identities owns or owned in a backup: the owner
+    // index and their owner folders
     public HashSet<long> GridIdsOf(IEnumerable<long> identityIds)
     {
+        var store = Store;
         var result = new HashSet<long>();
         foreach (var identity in identityIds.Distinct())
         {
-            var markers = new DirectoryInfo(
-                Path.Combine(BackupRoot, OwnersFolder, identity.ToString())
-            );
-            if (markers.Exists)
-                foreach (var marker in markers.GetFiles())
-                    if (long.TryParse(marker.Name, out var id))
-                        result.Add(id);
-
-            var folder = new DirectoryInfo(CreatePathForPlayer(BackupRoot, identity));
-            if (folder.Exists)
-                foreach (var grid in folder.GetDirectories())
-                    if (TrailingNumber(grid.Name) is var id and not 0)
-                        result.Add(id);
+            result.UnionWith(Wait(store.GridsOf(identity)));
+            foreach (var grid in Wait(store.Folders(PlayerFolderName(identity))))
+                if (TrailingNumber(grid) is var id and not 0)
+                    result.Add(id);
         }
 
         return result;
     }
 
-    public List<StoredBackup> BackupsOf(long gridId, Dictionary<long, List<DirectoryInfo>> dirs)
+    public List<StoredBackup> BackupsOf(long gridId, Dictionary<long, List<string>> dirs)
     {
-        var root = BackupRoot;
+        var store = Store;
         var result = new List<StoredBackup>();
         if (!dirs.TryGetValue(gridId, out var gridDirs))
             return result;
 
         foreach (var dir in gridDirs)
         {
-            var folderOwner = OwnerOfFolder(dir.Parent?.Name);
-            foreach (var file in dir.GetFiles("*.sbc", SearchOption.TopDirectoryOnly))
-            {
-                var sidecar = SidecarPath(file.FullName);
+            var folderOwner = OwnerOfFolder(dir.Substring(0, dir.IndexOf('/')));
+            foreach (var entry in Wait(store.Backups(dir, withInfo: true)))
                 result.Add(
                     new StoredBackup
                     {
-                        File = file,
-                        BackupId = file
-                            .FullName.Substring(root.Length)
-                            .TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                            .Replace(Path.DirectorySeparatorChar, '/'),
-                        Info = File.Exists(sidecar) ? Json.ReadFile<BackupInfo>(sidecar) : null,
+                        BackupId = entry.Key,
+                        WrittenUtc = entry.WrittenUtc,
+                        Info = entry.Info,
                         FolderOwner = folderOwner,
                     }
                 );
-            }
         }
 
         return result.OrderByDescending(b => b.TakenUtc).ToList();
@@ -219,27 +177,29 @@ public sealed partial class GridBackupService
 
     // The side file, or for an older backup what its file holds, with its
     // owner folder as its single owner. Null when the file can't be read.
-    public static BackupInfo Details(StoredBackup backup)
+    public BackupInfo Details(StoredBackup backup)
     {
         if (backup.Info != null)
             return backup.Info;
 
-        var builders = LoadBuilders(backup.File.FullName);
+        var builders = LoadBuilders(Wait(Store.Get(backup.BackupId)));
         if (builders == null)
             return null;
 
-        var info = DescribeBuilders(builders, backup.File.LastWriteTimeUtc);
+        var info = DescribeBuilders(builders, backup.WrittenUtc);
         info.OwnerIdentityIds = backup.Owners.ToList();
         info.OwnerSteamIds = SteamIdsOf(info.OwnerIdentityIds);
         return info;
     }
 
-    public static List<MyObjectBuilder_CubeGrid> LoadBuilders(string path)
+    public static List<MyObjectBuilder_CubeGrid> LoadBuilders(byte[] backup)
     {
         if (
-            !MyObjectBuilderSerializerKeen.DeserializeXML<MyObjectBuilder_Definitions>(
-                path,
-                out var definitions
+            backup == null
+            || !MyObjectBuilderSerializerKeen.DeserializeXML(
+                backup,
+                out MyObjectBuilder_Definitions definitions,
+                out _
             )
         )
             return null;
