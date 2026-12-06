@@ -403,4 +403,11 @@
   </Target>
 
   <Import Project="..\Shared\Shared.projitems" Label="Shared" />
+
+  <!-- Magnetar defines the PluginSdk contract symbols when it compiles the plugin from source
+       (PLUGIN_SDK_1_2 since Magnetar 2.4.3.13). This defines them for builds from here;
+       -p:PluginSdkContract=1.1 builds what an older Magnetar compiles. -->
+  <PropertyGroup Condition="'$(PluginSdkContract)' != '1.1'">
+    <DefineConstants>$(DefineConstants);PLUGIN_SDK_1_2</DefineConstants>
+  </PropertyGroup>
 </Project>

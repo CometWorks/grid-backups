@@ -224,6 +224,10 @@ public sealed class GridLossLog : IPluginGridHandover
             return;
         if (handingOver.ContainsKey(grid.EntityId))
             return;
+        // A cluster node that is not serving (draining, fenced after a link loss, stopping) unloads
+        // its partitions: those grids live on elsewhere
+        if (plugin.Backups?.NodeNotServing == true)
+            return;
 
         try
         {

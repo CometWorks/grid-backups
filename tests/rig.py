@@ -29,6 +29,7 @@ Paths, all overridable by environment variables:
     GB_BIN64                 Bin64 of the game client
     GB_GAME_CFG              SpaceEngineers.cfg the clients start from
     GB_REMOTE_REPO           Remote plugin working copy
+    GB_RELEASED_REPO         checkout of the released Grid Backups version, for test_upgrade.py
     GB_DIRECT_TRANSPORT_REPO DirectTransport working copy
 
 The server and the clients download hub plugins from GitHub. On a machine
@@ -252,6 +253,26 @@ class Server:
         # or cluster storage moves them
         self.plugin_dir = self.quasar / "GridBackups"
         self.backups = self.plugin_dir
+        self.plugin_repo = REPO
+
+    def use_plugin(self, repo: Path) -> None:
+        """The Grid Backups working copy this server loads at its next start,
+        with that copy's probe. The upgrade tests switch between this
+        repository and a checkout of the released version."""
+        self.plugin_repo = repo
+        if not (self.config / "Sources").exists():
+            return  # prepare() writes them
+        sources = {
+            "grid-backups": (repo, "GridBackups.xml"),
+            "grid-backups-probe": (repo / "tests" / "probe", "GridBackupsProbe.xml"),
+            "direct-transport": (DIRECT_TRANSPORT_REPO, "DirectTransportServer.xml"),
+        }
+        for entry in filter(
+            None, os.environ.get("GB_SERVER_DEV_FOLDERS", "").split(";")
+        ):
+            name, folder, file = entry.split("|")
+            sources[name] = (Path(folder), file)
+        write_sources(self.config / "Sources" / "sources.xml", sources)
 
     def prepare(self, admins) -> None:
         """Magnetar's config and the dedicated config, and an empty Quasar
@@ -264,17 +285,7 @@ class Server:
             shutil.copy(template / "config.xml", self.config / "config.xml")
             if (template / "GitHub").exists():
                 shutil.copytree(template / "GitHub", self.config / "GitHub")
-        sources = {
-            "grid-backups": (REPO, "GridBackups.xml"),
-            "grid-backups-probe": (PROBE, "GridBackupsProbe.xml"),
-            "direct-transport": (DIRECT_TRANSPORT_REPO, "DirectTransportServer.xml"),
-        }
-        for entry in filter(
-            None, os.environ.get("GB_SERVER_DEV_FOLDERS", "").split(";")
-        ):
-            name, folder, file = entry.split("|")
-            sources[name] = (Path(folder), file)
-        write_sources(self.config / "Sources" / "sources.xml", sources)
+        self.use_plugin(self.plugin_repo)
         (self.config / "Profiles").mkdir(exist_ok=True)
         (self.config / "Profiles" / "Current.xml").write_text(
             profile_xml(["direct-transport", GRID_BACKUPS_ID, PROBE_ID]),
@@ -401,7 +412,8 @@ class Server:
         )
         deadline = time.monotonic() + timeout
         while "Game ready" not in self.log.read_text(errors="replace"):
-            if self.pid() is None:
+            # Twice: a process reads as gone for a moment while it execs
+            if self.pid() is None and (time.sleep(1) or self.pid() is None):
                 raise RuntimeError(f"Server {self.index} exited, see {self.log}")
             if time.monotonic() > deadline:
                 raise TimeoutError(

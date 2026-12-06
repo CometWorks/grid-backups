@@ -32,6 +32,10 @@ public sealed partial class GridBackupService
     private readonly ConcurrentDictionary<long, byte> queuedGrids =
         new ConcurrentDictionary<long, byte>();
     private readonly Dictionary<long, GridState> states = new Dictionary<long, GridState>();
+
+    // Daily backups this process has written, by key
+    private readonly ConcurrentDictionary<string, byte> dailies =
+        new ConcurrentDictionary<string, byte>();
     private DateTime nextScanUtc = DateTime.MinValue;
     private int runningBackups;
     private DateTime lastCleanupUtc = DateTime.MinValue;
@@ -44,16 +48,19 @@ public sealed partial class GridBackupService
 
     private GridBackupsConfig Config => plugin.Config;
 
-    // The backup root by folder name: resolved, and its folder made, once. In a cluster it is in the
-    // shared directory, which can be a network mount where each file call takes round trips.
+    // The backup root as a folder, by folder name: resolved, and made, once. A plain server's store is
+    // there. In a cluster it is in the shared directory, which only the hosts of that directory have;
+    // the cluster's store does not go through it.
     private readonly object rootLock = new object();
     private (string Folder, bool Quasar, string Path) root;
+
+    private string BackupFolder => SanitizeSegment(Config.BackupFolderName, "GridBackups");
 
     public string BackupRoot
     {
         get
         {
-            var folder = SanitizeSegment(Config.BackupFolderName, "GridBackups");
+            var folder = BackupFolder;
             lock (rootLock)
             {
                 var quasar = Config.UseQuasarConfigFolder;
@@ -71,20 +78,101 @@ public sealed partial class GridBackupService
         }
     }
 
-    private IGridBackupStore store;
+    /// <summary>
+    /// Whether a cluster process has somewhere to keep backups: the cluster's storage service or a
+    /// shared directory. Without either the plugin stays off rather than keep backups only this node sees.
+    /// </summary>
+    public static bool ClusterStorageConfigured =>
+        PluginStorage.Root != null || StorageService != null;
 
-    /// <summary>The store at the backup root; a new one when the root changes</summary>
+    /// <summary>
+    /// The address of the cluster's storage service, null without one. The service is reached through
+    /// the Plugin SDK's shared store (contract 1.2); a cluster without it keeps the shared directory.
+    /// </summary>
+    public static string StorageService
+    {
+        get
+        {
+            var service = Environment.GetEnvironmentVariable("CLUSTER_STORAGE");
+            return string.IsNullOrWhiteSpace(service) ? null : service;
+        }
+    }
+
+    private IGridBackupStore store;
+    private string storeFolder;
+
+    /// <summary>
+    /// The store: a plain server's folder, a cluster's shared directory, or with the cluster's storage
+    /// service the shared store behind an upload queue on this node's disk (SE-2282). Making it touches
+    /// no network and, with the service, no shared storage.
+    /// </summary>
     public IGridBackupStore Store
     {
         get
         {
-            var path = BackupRoot;
+            var service = PluginCluster.IsClusterProcess ? StorageService : null;
+            if (service == null)
+            {
+                var path = BackupRoot;
+                lock (rootLock)
+                {
+                    if (store?.Location != path)
+                        store = new FileGridBackupStore(path);
+                    return store;
+                }
+            }
+
+#if PLUGIN_SDK_1_2
+            var folder = BackupFolder;
             lock (rootLock)
             {
-                if (store?.Location != path)
-                    store = new FileGridBackupStore(path);
-                return store;
+                if (store != null && storeFolder == folder)
+                    return store;
+                (store as IDisposable)?.Dispose();
+                var shared = new SharedGridBackupStore(
+                    PluginStorage.GetSharedStore(PluginId),
+                    folder,
+                    $"storage service {service}, {folder}"
+                );
+                var queue = new QueuedGridBackupStore(
+                    shared,
+                    Path.Combine(
+                        Environment.GetEnvironmentVariable("CLUSTER_DATA_ROOT")
+                            ?? MyFileSystem.UserDataPath,
+                        "GridBackupsUploadQueue"
+                    ),
+                    () => (long)Config.UploadQueueMegabytes << 20,
+                    (line, error) =>
+                    {
+                        if (error == null)
+                            plugin.Log.Info(line);
+                        else
+                            plugin.Log.Warning(line, new { error = error.Message });
+                    }
+                );
+                // Retention of the grid's folder once its new backup is there
+                queue.BackupUploaded += key =>
+                {
+                    try
+                    {
+                        CleanUpDirectory(shared, key.Substring(0, key.LastIndexOf('/')));
+                    }
+                    catch (Exception ex)
+                    {
+                        plugin.Log.Warning(
+                            "Backup retention failed",
+                            new { key, error = ex.Message }
+                        );
+                    }
+                };
+                storeFolder = folder;
+                return store = queue;
             }
+#else
+            throw new InvalidOperationException(
+                "This cluster has a storage service, which Grid Backups reaches through Plugin SDK contract 1.2: update Magnetar to 2.4.3.13 or later."
+            );
+#endif
         }
     }
 
@@ -177,12 +265,44 @@ public sealed partial class GridBackupService
         )
             return false;
 
-        return BackupBuilders(
+        return BackupLater(
             ownerIdentity,
             grids,
             BackupReason.BeforeConcealment,
             respectMinDelay: true
         );
+    }
+
+    // The hooks' backups: the caller, which can be the game thread, has built the object builders;
+    // serializing and storing them is a worker's. True when the backup was taken on.
+    private bool BackupLater(
+        long ownerIdentity,
+        IReadOnlyList<MyObjectBuilder_CubeGrid> grids,
+        BackupReason reason,
+        bool respectMinDelay
+    )
+    {
+        var primary = grids.OrderByDescending(g => g.CubeBlocks?.Count ?? 0).First().EntityId;
+        if (respectMinDelay && !MinDelayElapsed(primary))
+            return false;
+        // A caller that asks regardless of the time since the last backup gets every backup it asks for
+        if (respectMinDelay && !queuedGrids.TryAdd(primary, 0))
+            return false;
+        Interlocked.Increment(ref runningBackups);
+        Task.Run(() =>
+        {
+            try
+            {
+                BackupBuilders(ownerIdentity, grids, reason, respectMinDelay);
+            }
+            finally
+            {
+                if (respectMinDelay)
+                    queuedGrids.TryRemove(primary, out _);
+                Interlocked.Decrement(ref runningBackups);
+            }
+        });
+        return true;
     }
 
     // Cheap enough for the update thread: no object builders. Answers whether
@@ -226,13 +346,13 @@ public sealed partial class GridBackupService
         if (!Config.Enabled || grids == null || grids.Count == 0)
             return false;
 
-        return BackupBuilders(ownerIdentity, grids, BackupReason.Manual, respectMinDelay);
+        return BackupLater(ownerIdentity, grids, BackupReason.Manual, respectMinDelay);
     }
 
     public string GetStatus()
     {
         lock (stateLock)
-            return $"root={BackupRoot}, tracked={states.Count}, running={runningBackups}, nextScanUtc={nextScanUtc:O}"
+            return $"root={Store.Location}, tracked={states.Count}, running={runningBackups}, nextScanUtc={nextScanUtc:O}"
                 + (nodeHold == null ? "" : $", hold={nodeHold}");
     }
 
@@ -398,7 +518,18 @@ public sealed partial class GridBackupService
             lock (gridLocks.GetOrAdd(gridFolder, _ => new object()))
             {
                 using var folderLock = (store as FileGridBackupStore)?.LockGrid(gridFolder);
-                var existing = Wait(store.Backups(gridFolder, withInfo: false));
+                // What the folder holds, for the time since the grid's last backup by any node and for
+                // free names. A storage that can't be reached does not stop a backup: its key is unique,
+                // and the upload queue keeps it until the storage is back.
+                IReadOnlyList<BackupEntry> existing;
+                try
+                {
+                    existing = Wait(store.Backups(gridFolder, withInfo: false));
+                }
+                catch (IOException) when (store is QueuedGridBackupStore)
+                {
+                    existing = Array.Empty<BackupEntry>();
+                }
                 if (PluginCluster.IsClusterProcess)
                 {
                     var latest = existing
@@ -439,7 +570,15 @@ public sealed partial class GridBackupService
                 if (Config.NumberOfDailyBackupSaves > 0)
                 {
                     var daily = $"{DailyPrefix}_{now:yyyy_MM_dd}.sbc";
-                    if (!taken.Contains(daily))
+                    // Behind the upload queue the listing can't say what is still queued, so there
+                    // it is also once a day per grid from this process
+                    if (
+                        !taken.Contains(daily)
+                        && (
+                            store is not QueuedGridBackupStore
+                            || dailies.TryAdd(gridFolder + "/" + daily, 0)
+                        )
+                    )
                         Wait(store.Put(gridFolder + "/" + daily, bytes, info));
                 }
 
@@ -454,7 +593,9 @@ public sealed partial class GridBackupService
                 if (!Wait(store.Put(key, bytes, info)))
                     return false;
 
-                CleanUpDirectory(store, gridFolder);
+                // Behind the upload queue the retention runs when the backup has arrived
+                if (store is not QueuedGridBackupStore)
+                    CleanUpDirectory(store, gridFolder);
             }
 
             var backupUtc = DateTime.UtcNow;

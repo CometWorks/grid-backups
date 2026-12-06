@@ -70,7 +70,24 @@ public sealed class Plugin : IPlugin
             var schemaJson = ConfigStorage.SaveJson(Config);
             File.WriteAllText(Path.Combine(PluginDataPath, Name + ".schema.json"), schemaJson);
 
-            Log.Info("Loaded", new { PluginDataPath, Backups.BackupRoot });
+            if (
+                PluginSdk.Clustering.PluginCluster.IsClusterProcess
+                && !GridBackupService.ClusterStorageConfigured
+            )
+                throw new InvalidOperationException(
+                    "This cluster has no shared storage: neither a storage service (CLUSTER_STORAGE) nor a shared directory (CLUSTER_SHARED_ROOT)"
+                );
+#if !PLUGIN_SDK_1_2
+            if (
+                PluginSdk.Clustering.PluginCluster.IsClusterProcess
+                && GridBackupService.StorageService != null
+            )
+                throw new InvalidOperationException(
+                    "This cluster has a storage service, which Grid Backups reaches through Plugin SDK contract 1.2: update Magnetar to 2.4.3.13 or later."
+                );
+#endif
+            // The store is made at its first use, on a worker: nothing here touches the shared storage
+            Log.Info("Loaded", new { PluginDataPath });
         }
         catch (Exception ex)
         {

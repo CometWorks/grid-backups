@@ -5,14 +5,35 @@ Magnetar server plugin for Space Engineers dedicated servers.
 GridBackups exports ship/station grid blueprints on configurable backup triggers.
 Standalone servers keep backups in the Quasar data folder by default.
 
-In a cluster, the plugin automatically uses `PluginStorage.GetSharedDirectory`
-regardless of `UseQuasarConfigFolder`. Each node backs up the grids it sees into
-the same plugin directory. Writes use temporary files and atomic rename;
-per-grid file locks coordinate daily backups and retention across nodes. Normal
-backup filenames include a unique suffix to avoid collisions across Hosts.
-An automatic backup is counted only after its file is written successfully;
-failed writes can be retried on the next scan.
-The shared filesystem must support advisory file locks and atomic rename.
+In a cluster, the plugin keeps its backups in the cluster's shared storage
+regardless of `UseQuasarConfigFolder`. On one Host that is the plugin's folder
+in the shared directory (`CLUSTER_SHARED_ROOT`), where per-grid file locks
+coordinate the nodes, as in earlier versions. A cluster on several Host machines
+runs the cluster's storage service (`CLUSTER_STORAGE`) instead, and the nodes of
+every Host reach the same backups over the network through the Plugin SDK's
+shared store. The files are the same either way, so backups taken before are
+kept and nothing is converted.
+
+With the storage service a backup is written once under a unique name and never
+changed, so nodes need no locks. A node first writes a backup to an
+upload queue on its own disk (`GridBackupsUploadQueue` in the node's data
+folder) and sends it to the store in the background, in order. A backup is
+therefore taken while the storage can't be reached, for example while a region
+Host's link to the main Host is down; it survives a node restart and arrives
+when the storage is back. The queue holds at most `UploadQueueMegabytes` (2048).
+A node that stops first waits up to `UploadQueueStopSeconds` (30) for its queue to
+reach the storage, because only that node can read its queue. What is still queued
+then is logged as an error with the folder, and is sent when the node starts again
+with the same data folder. A node that is removed for good after such a stop keeps
+those backups on its disk.
+When it is full a backup is refused and taken at a later scan. Listings, the
+owner index and the hourly deletion of old backups are answered from the
+storage service's index. No storage call runs on the game thread.
+
+The storage service needs Magnetar 2.4.3.13 or later (Plugin SDK contract 1.2).
+On an older Magnetar the plugin works as before on a plain server and on a
+one-Host cluster, and fails to load in a cluster that announces a storage
+service. Update all nodes of a cluster together.
 
 On a cluster with a Gateway, a node backs up only the grids it owns and
 simulates (`PluginClusterClient.LocateEntity` says `Local`). It writes nothing
@@ -22,12 +43,10 @@ is skipped. So is a grid in the first `ClusterSettleSeconds` after its
 partition came to the node (a load or a handover) or after it arrived there.
 The plugin logs `Backups on hold` and `Backups resumed` with the reason, and
 each backup's side file names the node that took it. Nodes that only share a
-storage root, without a Gateway, back up every grid they see, coordinating
-through the locks.
+storage root, without a Gateway, back up every grid they see.
 Quasar sets `CLUSTER_SHARED_ROOT` automatically for a single Host. A cluster on
-several Hosts needs one shared filesystem mounted at the same path on each;
-Quasar does not provision that mount. Without the shared root, the plugin fails
-to load instead of writing separate per-Host backups.
+several Hosts needs the cluster's storage service. With neither, the plugin
+fails to load instead of writing separate per-Host backups.
 
 ## Configuration
 
@@ -38,6 +57,8 @@ Important options:
 - Standalone storage root defaults to the Quasar data folder (`QUASAR_DATA_DIR`, derived from `QUASAR_DS_CONFIG_PATH`, or the platform default Quasar config directory). With `UseQuasarConfigFolder` off it is the server's data folder instead. Cluster storage uses the SDK shared root.
 - Minimum and maximum minutes since last backup.
 - In a cluster, the seconds to hold backups after a node start, a partition load or handover, or a grid arrival (`ClusterSettleSeconds`).
+- In a cluster, the megabytes of backups a node may hold on its own disk while the shared storage can't be reached (`UploadQueueMegabytes`).
+- In a cluster, the seconds a stopping node waits for its queued backups to reach the shared storage (`UploadQueueStopSeconds`).
 - Backup before concealment via public plugin entrypoint.
 - Backup when steady after a configured unchanged block-count duration.
 - Backup after a configured maximum block-count change.

@@ -45,10 +45,61 @@ public sealed partial class GridBackupService
             return;
         stopping = true;
         NodeHold(DateTime.UtcNow);
+        FlushUploads();
+    }
+
+    // A node that is drained or removed may never start again, and only it can read its upload queue:
+    // the stop waits for the queued backups to reach the storage, for a bounded time
+    private void FlushUploads()
+    {
+        QueuedGridBackupStore queue;
+        lock (rootLock)
+            queue = store as QueuedGridBackupStore;
+        if (queue == null || queue.Pending.Count == 0)
+            return;
+
+        var waiting = queue.Pending;
+        if (queue.Flush(TimeSpan.FromSeconds(Config.UploadQueueStopSeconds)))
+        {
+            plugin.Log.Info(
+                "Backup upload queue sent before the stop",
+                new { writes = waiting.Count }
+            );
+            return;
+        }
+
+        var left = queue.Pending;
+        plugin.Log.Error(
+            "Backups stay in this node's upload queue after the stop: the storage was not reachable. "
+                + "They are sent when this node starts again with the same data folder.",
+            new
+            {
+                node = NodeId,
+                writes = left.Count,
+                megabytes = left.Bytes >> 20,
+                folder = queue.Folder,
+            }
+        );
     }
 
     // A grid that arrived by handover settles before its first backup here
     public void Arrived(long gridId) => arrivedUtc[gridId] = DateTime.UtcNow;
+
+    // Whether this cluster node is stopping or not serving (draining, fenced): what it closes then is
+    // unloaded, not lost. A node in its first minutes of serving is on hold for backups but does serve.
+    public bool NodeNotServing
+    {
+        get
+        {
+            if (stopping)
+                return true;
+            if (!ClusterRuntime)
+                return false;
+            cluster ??= PluginCluster.ForPlugin(PluginId);
+            var context = cluster.Context;
+            return context == null || !context.Available;
+        }
+    }
 
     // Why this node backs up nothing now, or null. Logs each change.
     private string NodeHold(DateTime now)
