@@ -30,6 +30,12 @@ When it is full a backup is refused and taken at a later scan. Listings, the
 owner index and the hourly deletion of old backups are answered from the
 storage service's index. No storage call runs on the game thread.
 
+At most four backups are serialized and queued at once, and a backup and its
+retention list only the grid's own folder. A backup the storage will never take
+(over the storage's blob limit, 256 MiB, or a file name over 255 bytes) is dropped from the
+queue with a warning that names it, and the ones behind it go on. Long player and
+grid names are cut to 200 bytes in the folder names.
+
 The storage service needs Magnetar 2.4.3.13 or later (Plugin SDK contract 1.2).
 On an older Magnetar the plugin works as before on a plain server and on a
 one-Host cluster, and fails to load in a cluster that announces a storage
