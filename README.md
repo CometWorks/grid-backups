@@ -25,7 +25,8 @@ A node that stops first waits up to `UploadQueueStopSeconds` (30) for the backup
 has begun and for its queue to reach the storage, because only that node can read its queue. What is still queued
 then is logged as an error with the folder, and is sent when the node starts again
 with the same data folder. A node that is removed for good after such a stop keeps
-those backups on its disk.
+those backups on its disk. A cluster node that has drained ends without telling its
+plugins, so it does not wait: what is queued stays on its disk for the next start.
 When it is full a backup is refused and taken at a later scan. Listings, the
 owner index and the hourly deletion of old backups are answered from the
 storage service's index. No storage call runs on the game thread, except
