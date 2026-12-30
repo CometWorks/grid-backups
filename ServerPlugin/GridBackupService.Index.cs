@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Sandbox.Definitions;
 using Sandbox.Game.World;
 using VRage.Game;
@@ -111,27 +113,65 @@ public sealed partial class GridBackupService
         return pcu;
     }
 
-    // Every grid folder of every owner folder, by grid id: a grid has more
-    // than one when it was renamed or its first big owner changed
-    public Dictionary<long, List<string>> GridDirectories()
-    {
-        var store = Store;
-        var result = new Dictionary<long, List<string>>();
-        foreach (var owner in Wait(store.Folders("")))
-        {
-            foreach (var grid in Wait(store.Folders(owner)))
-            {
-                var id = TrailingNumber(grid);
-                if (id == 0)
-                    continue;
-                if (!result.TryGetValue(id, out var list))
-                    result[id] = list = new List<string>();
-                list.Add(owner + "/" + grid);
-            }
-        }
+    // Listings asked of the store at once. The cluster's store answers them from memory over one
+    // connection, so a walk costs a far node a few round trips instead of one per folder.
+    private const int ParallelListings = 256;
 
-        return result;
+    internal static async Task Each<T>(int parallel, IEnumerable<T> items, Func<T, Task> work)
+    {
+        using var slots = new SemaphoreSlim(parallel);
+        await Task.WhenAll(
+                items.Select(async item =>
+                {
+                    await slots.WaitAsync().ConfigureAwait(false);
+                    try
+                    {
+                        await work(item).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        slots.Release();
+                    }
+                })
+            )
+            .ConfigureAwait(false);
     }
+
+    // Asks the store about every item at once and keeps the answers in the items' order
+    private static async Task<List<(T Item, TResult Answer)>> AskAll<T, TResult>(
+        IEnumerable<T> items,
+        Func<T, Task<TResult>> ask
+    )
+    {
+        var asked = items.ToList();
+        var answers = new (T, TResult)[asked.Count];
+        await Each(
+                ParallelListings,
+                Enumerable.Range(0, asked.Count),
+                async at => answers[at] = (asked[at], await ask(asked[at]).ConfigureAwait(false))
+            )
+            .ConfigureAwait(false);
+        return answers.ToList();
+    }
+
+    // Every grid folder of every owner folder: "<owner folder>/<grid folder>"
+    private static async Task<List<string>> GridFolders(IGridBackupStore store)
+    {
+        var owners = await store.Folders("").ConfigureAwait(false);
+        return (await AskAll(owners, store.Folders).ConfigureAwait(false))
+            .SelectMany(owner => owner.Answer.Select(grid => owner.Item + "/" + grid))
+            .ToList();
+    }
+
+    // The same by grid id: a grid has more than one folder when it was renamed or its first big
+    // owner changed
+    private static Dictionary<long, List<string>> ByGridId(IEnumerable<string> folders) =>
+        folders
+            .GroupBy(TrailingNumber)
+            .Where(group => group.Key != 0)
+            .ToDictionary(group => group.Key, group => group.ToList());
+
+    public Dictionary<long, List<string>> GridDirectories() => ByGridId(Wait(GridFolders(Store)));
 
     // Grid ids any of these identities owns or owned in a backup: the owner
     // index and their owner folders
@@ -157,10 +197,10 @@ public sealed partial class GridBackupService
         if (!dirs.TryGetValue(gridId, out var gridDirs))
             return result;
 
-        foreach (var dir in gridDirs)
+        foreach (var (dir, entries) in Wait(AskAll(gridDirs, d => store.Backups(d, true))))
         {
             var folderOwner = OwnerOfFolder(dir.Substring(0, dir.IndexOf('/')));
-            foreach (var entry in Wait(store.Backups(dir, withInfo: true)))
+            foreach (var entry in entries)
                 result.Add(
                     new StoredBackup
                     {

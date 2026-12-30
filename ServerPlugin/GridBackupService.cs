@@ -534,7 +534,7 @@ public sealed partial class GridBackupService
                 IReadOnlyList<BackupEntry> existing;
                 try
                 {
-                    existing = Wait(store.Backups(gridFolder, withInfo: false, fresh: true));
+                    existing = Wait(store.Backups(gridFolder, withInfo: false));
                 }
                 catch (IOException) when (store is QueuedGridBackupStore)
                 {
@@ -804,7 +804,7 @@ public sealed partial class GridBackupService
         var normalCount = 0;
         var dailyCount = 0;
 
-        foreach (var entry in Wait(store.Backups(gridFolder, withInfo: false, fresh: true)))
+        foreach (var entry in Wait(store.Backups(gridFolder, withInfo: false)))
         {
             var isDaily = entry.Name.StartsWith(DailyPrefix, StringComparison.OrdinalIgnoreCase);
             if (

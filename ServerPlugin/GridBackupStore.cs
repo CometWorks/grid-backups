@@ -56,14 +56,14 @@ public interface IGridBackupStore
     /// <summary>The folders in a folder: "" lists the owner folders, an owner folder its grid folders.</summary>
     Task<IReadOnlyList<string>> Folders(string folder);
 
-    /// <summary>
-    /// The backups in a grid folder, newest first, with their side files when withInfo. A listing that
-    /// belongs to a walk over many folders may be some seconds old; with fresh it is this folder now.
-    /// </summary>
-    Task<IReadOnlyList<BackupEntry>> Backups(string folder, bool withInfo, bool fresh = false);
+    /// <summary>The backups in a grid folder, newest first, with their side files when withInfo.</summary>
+    Task<IReadOnlyList<BackupEntry>> Backups(string folder, bool withInfo);
 
     /// <summary>The grid ids the index has for this identity.</summary>
     Task<IReadOnlyList<long>> GridsOf(long identityId);
+
+    /// <summary>The whole index: every identity and grid id it has.</summary>
+    Task<IReadOnlyList<(long Owner, long Grid)>> Markers();
 
     /// <summary>A loss or restore record (kind "losses" or "restored").</summary>
     Task PutRecord(string kind, string name, object record);
@@ -205,11 +205,7 @@ public sealed class FileGridBackupStore : IGridBackupStore
         return Task.FromResult(names);
     }
 
-    public Task<IReadOnlyList<BackupEntry>> Backups(
-        string folder,
-        bool withInfo,
-        bool fresh = false
-    )
+    public Task<IReadOnlyList<BackupEntry>> Backups(string folder, bool withInfo)
     {
         var dir = new DirectoryInfo(PathOf(folder));
         IReadOnlyList<BackupEntry> entries = dir.Exists
@@ -243,6 +239,18 @@ public sealed class FileGridBackupStore : IGridBackupStore
                 .ToList()
             : new List<long>();
         return Task.FromResult(ids);
+    }
+
+    public async Task<IReadOnlyList<(long Owner, long Grid)>> Markers()
+    {
+        var owners = new DirectoryInfo(Path.Combine(Location, OwnersFolder));
+        var markers = new List<(long, long)>();
+        if (owners.Exists)
+            foreach (var folder in owners.GetDirectories())
+                if (long.TryParse(folder.Name, out var owner))
+                    foreach (var grid in await GridsOf(owner).ConfigureAwait(false))
+                        markers.Add((owner, grid));
+        return markers;
     }
 
     private string RecordFolder(string kind) =>

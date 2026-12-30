@@ -23,8 +23,9 @@ public sealed class SharedGridBackupStore : IGridBackupStore
 {
     private const string OwnersFolder = ".owners";
 
-    // Reads of side files and records in flight at once
-    private const int Parallel = 16;
+    // Reads of side files and records in flight at once. They share one connection, so many at once
+    // cost a far node one round trip instead of one each.
+    private const int Parallel = 64;
 
     // Deletes per batch of a sweep
     private const int SweepBatch = 200;
@@ -155,98 +156,10 @@ public sealed class SharedGridBackupStore : IGridBackupStore
             .ConfigureAwait(false);
         if (!result.Ok)
             throw Unreachable("delete", result.Code);
-        foreach (var gone in new[] { K(key), K(Sidecar(key)), K(key + "B5") })
-            deleted[gone] = DateTime.UtcNow;
     }
 
-    // A walk over the owners (find, the companion's lists) asks for every owner's folders and markers,
-    // which would be a round trip each. A root listing, or the third listing within a second of the
-    // last, therefore fetches the whole index in one call, and for a few seconds the folders, backups
-    // and owner markers are answered from it. A backup taken meanwhile shows a few seconds
-    // later, also one of this node: a round of backups must not make every write fetch the index again.
-    // What a backup and its retention ask about their own folder is always fresh and no part of a walk.
-    private static readonly TimeSpan SnapshotFor = TimeSpan.FromSeconds(10);
-    private Tuple<DateTime, IReadOnlyList<StoreEntry>> snapshot;
-
-    // What this node deleted lately, left out of the snapshot. A backup's key never comes back.
-    private readonly ConcurrentDictionary<string, DateTime> deleted =
-        new ConcurrentDictionary<string, DateTime>();
-
-    // One fetch of the index at a time; the others wait and use it
-    private readonly SemaphoreSlim fetching = new SemaphoreSlim(1);
-    private long lastListing;
-    private int burst;
-
-    // Counts listings that follow each other closely; true from the third
-    private bool Walking()
+    private async Task<IReadOnlyList<StoreEntry>> List(string folder, bool shallow)
     {
-        long now = DateTime.UtcNow.Ticks;
-        long before = Interlocked.Exchange(ref lastListing, now);
-        if (now - before > TimeSpan.TicksPerSecond)
-            Volatile.Write(ref burst, 0);
-        return Interlocked.Increment(ref burst) >= 3;
-    }
-
-    // What a shallow listing of the folder would say, from the snapshot; null without a fresh one
-    private IReadOnlyList<StoreEntry> FromSnapshot(string folder)
-    {
-        var taken = Volatile.Read(ref snapshot);
-        if (taken == null || DateTime.UtcNow - taken.Item1 > SnapshotFor)
-            return null;
-        var prefix = folder == "" ? root : K(folder) + "/";
-        var entries = new List<StoreEntry>();
-        var folders = new HashSet<string>();
-        foreach (var entry in taken.Item2)
-        {
-            if (
-                !entry.Key.StartsWith(prefix, StringComparison.Ordinal)
-                || deleted.ContainsKey(entry.Key)
-            )
-                continue;
-            var slash = entry.Key.IndexOf('/', prefix.Length);
-            if (slash < 0)
-                entries.Add(entry);
-            else if (folders.Add(entry.Key.Substring(0, slash)))
-                entries.Add(new StoreEntry(entry.Key.Substring(0, slash), true, 0, default));
-        }
-        return entries;
-    }
-
-    private async Task<IReadOnlyList<StoreEntry>> List(
-        string folder,
-        bool shallow,
-        bool fresh = false
-    )
-    {
-        if (shallow && !fresh)
-        {
-            var known = FromSnapshot(folder);
-            if (known == null && (Walking() || folder == ""))
-            {
-                await fetching.WaitAsync().ConfigureAwait(false);
-                try
-                {
-                    known = FromSnapshot(folder);
-                    if (known == null)
-                    {
-                        var all = await store.ListAsync(root, false).ConfigureAwait(false);
-                        if (!all.Ok)
-                            throw Unreachable("listing", all.Code);
-                        Volatile.Write(ref snapshot, Tuple.Create(DateTime.UtcNow, all.Entries));
-                        foreach (var old in deleted)
-                            if (DateTime.UtcNow - old.Value > TimeSpan.FromMinutes(1))
-                                deleted.TryRemove(old.Key, out _);
-                        known = FromSnapshot(folder);
-                    }
-                }
-                finally
-                {
-                    fetching.Release();
-                }
-            }
-            if (known != null)
-                return known;
-        }
         var prefix = folder == "" ? root : K(folder) + "/";
         var listing = await store.ListAsync(prefix, shallow).ConfigureAwait(false);
         if (!listing.Ok)
@@ -263,13 +176,9 @@ public sealed class SharedGridBackupStore : IGridBackupStore
             .Where(name => !name.StartsWith("."))
             .ToList();
 
-    public async Task<IReadOnlyList<BackupEntry>> Backups(
-        string folder,
-        bool withInfo,
-        bool fresh = false
-    )
+    public async Task<IReadOnlyList<BackupEntry>> Backups(string folder, bool withInfo)
     {
-        var listed = await List(folder, shallow: true, fresh).ConfigureAwait(false);
+        var listed = await List(folder, shallow: true).ConfigureAwait(false);
         var sidecars = new HashSet<string>(
             listed.Where(e => e.Key.EndsWith(".json", StringComparison.Ordinal)).Select(e => e.Key)
         );
@@ -284,7 +193,9 @@ public sealed class SharedGridBackupStore : IGridBackupStore
             })
             .ToList();
         if (withInfo)
-            await Each(
+            await GridBackupService
+                .Each(
+                    Parallel,
                     entries.Where(entry => sidecars.Contains(root + Sidecar(entry.Key))),
                     async entry =>
                         entry.Info = await ReadJson<BackupInfo>(root + Sidecar(entry.Key))
@@ -297,6 +208,18 @@ public sealed class SharedGridBackupStore : IGridBackupStore
         (await List($"{OwnersFolder}/{identityId}", shallow: true).ConfigureAwait(false))
             .Select(entry => long.TryParse(NameOf(entry.Key), out var id) ? id : 0)
             .Where(id => id != 0)
+            .ToList();
+
+    public async Task<IReadOnlyList<(long Owner, long Grid)>> Markers() =>
+        (await List(OwnersFolder, shallow: false).ConfigureAwait(false))
+            .Select(entry => entry.Key.Split('/'))
+            .Select(parts =>
+                (
+                    long.TryParse(parts[^2], out var owner) ? owner : 0,
+                    long.TryParse(parts[^1], out var grid) ? grid : 0
+                )
+            )
+            .Where(marker => marker.Item2 != 0)
             .ToList();
 
     private static string RecordFolder(string kind) =>
@@ -324,7 +247,9 @@ public sealed class SharedGridBackupStore : IGridBackupStore
             .Where(e => !e.IsFolder && e.Key.EndsWith(".json", StringComparison.Ordinal))
             .ToList();
         // Only records not read before cost a call each
-        await Each(
+        await GridBackupService
+            .Each(
+                Parallel,
                 listed.Where(e =>
                     !records.TryGetValue(e.Key, out var known) || known.Written != e.ModifiedUtc
                 ),
@@ -358,26 +283,6 @@ public sealed class SharedGridBackupStore : IGridBackupStore
         {
             return null;
         }
-    }
-
-    private static async Task Each<T>(IEnumerable<T> items, Func<T, Task> work)
-    {
-        using var slots = new SemaphoreSlim(Parallel);
-        await Task.WhenAll(
-                items.Select(async item =>
-                {
-                    await slots.WaitAsync().ConfigureAwait(false);
-                    try
-                    {
-                        await work(item).ConfigureAwait(false);
-                    }
-                    finally
-                    {
-                        slots.Release();
-                    }
-                })
-            )
-            .ConfigureAwait(false);
     }
 
     public async Task<int> Sweep(DateTime cutoff)

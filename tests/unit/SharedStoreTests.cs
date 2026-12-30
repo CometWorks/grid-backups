@@ -153,7 +153,7 @@ public sealed class SharedStoreTests : IDisposable
         Assert.True(
             await shared.Put("8/Other_2/2026_12_05_13_00_00_d.sbc", new byte[] { 1 }, null)
         );
-        Assert.Equal(2, (await shared.Backups("8/Other_2", withInfo: false, fresh: true)).Count);
+        Assert.Equal(2, (await shared.Backups("8/Other_2", withInfo: false)).Count);
         await shared.Delete("8/Other_2/2026_12_05_13_00_00_d.sbc");
         Assert.Single(await shared.Backups("8/Other_2", withInfo: false));
 
@@ -278,11 +278,11 @@ public sealed class SharedStoreTests : IDisposable
         public Task<IReadOnlyList<string>> Folders(string folder) =>
             throw new NotSupportedException();
 
-        public Task<IReadOnlyList<BackupEntry>> Backups(
-            string folder,
-            bool withInfo,
-            bool fresh = false
-        ) => throw new NotSupportedException();
+        public Task<IReadOnlyList<BackupEntry>> Backups(string folder, bool withInfo) =>
+            throw new NotSupportedException();
+
+        public Task<IReadOnlyList<(long Owner, long Grid)>> Markers() =>
+            throw new NotSupportedException();
 
         public Task<IReadOnlyList<long>> GridsOf(long identityId) =>
             throw new NotSupportedException();
@@ -455,9 +455,22 @@ public sealed class SharedStoreTests : IDisposable
 
         protected override object Invoke(MethodInfo method, object[] args)
         {
+            var answer = method.Invoke(Inner, args);
             if (method.Name == nameof(ISharedStoreProvider.ListAsync))
+            {
                 Asked.Enqueue((string)args[0]);
-            return method.Invoke(Inner, args);
+                return Late((Task<StoreListing>)answer);
+            }
+            return answer is Task<StoreResult> result ? Late(result) : answer;
+        }
+
+        // The round trip to a storage far away
+        public TimeSpan RoundTrip;
+
+        private async Task<T> Late<T>(Task<T> answer)
+        {
+            await Task.Delay(RoundTrip);
+            return await answer;
         }
     }
 
@@ -483,26 +496,118 @@ public sealed class SharedStoreTests : IDisposable
                         Task.Run(async () =>
                         {
                             var folder = $"7/Ship_{n}";
-                            Assert.Single(await shared.Backups(folder, false, fresh: true));
+                            Assert.Single(await shared.Backups(folder, false));
                             Assert.True(
                                 await shared.Put(folder + "/b.sbc", Bytes("x"), Info(n, 7))
                             );
-                            Assert.Equal(
-                                2,
-                                (await shared.Backups(folder, false, fresh: true)).Count
-                            );
+                            Assert.Equal(2, (await shared.Backups(folder, false)).Count);
                         })
                     )
             );
             Assert.Equal(80, listings.Asked.Count);
             Assert.All(listings.Asked, prefix => Assert.Contains("/7/Ship_", prefix));
+        }
+        finally
+        {
+            PluginStorage.UnregisterStoreProvider(proxy);
+            PluginStorage.RegisterStoreProvider(service);
+        }
+    }
 
-            // A walk over all of them at once fetches the index a single time
-            listings.Asked.Clear();
-            await Task.WhenAll(
-                Enumerable.Range(0, 40).Select(_ => Task.Run(() => shared.Folders("")))
-            );
-            Assert.Single(listings.Asked);
+    private static string[] Shown(IEnumerable<BackupGridEntry> grids) =>
+        grids.Select(grid => $"{grid.OwnerIdentityId}:{grid.Folder}").ToArray();
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AListHasOnlyShipsWithABackupTheOwnerIsIn(bool files)
+    {
+        var shared = Shared;
+        var service = rig.Service;
+        if (files)
+        {
+            Environment.SetEnvironmentVariable("CLUSTER_NODE_ID", null);
+            Environment.SetEnvironmentVariable("CLUSTER_STORAGE", null);
+            service = new GridBackupService(rig.Plugin);
+            Assert.IsType<FileGridBackupStore>(service.Store);
+        }
+        var store = files ? service.Store : shared;
+
+        await store.Put("7/Own_1/a.sbc", Bytes("x"), Info(1, 7));
+        await store.Put("77/Neighbor_2/a.sbc", Bytes("x"), Info(2, 77));
+        await store.Put("8/Shared_3/a.sbc", Bytes("x"), Info(3, 8, 7));
+        // 7 owned this one once. Its backups from then are gone, the marker is not
+        await store.Put("8/Sold_4/old.sbc", Bytes("x"), Info(4, 8, 7));
+        await store.Put("8/Sold_4/new.sbc", Bytes("x"), Info(4, 8));
+        await store.Delete("8/Sold_4/old.sbc");
+        Assert.Contains(4, await store.GridsOf(7));
+        // Renamed, both folders are its own
+        await store.Put("7/Renamed_1/a.sbc", Bytes("x"), Info(1, 7));
+        // The folder of an owner this server doesn't know
+        await store.Put("999/Wreck_5/a.sbc", Bytes("x"), Info(5, 999, 8));
+
+        Assert.Equal(
+            new[] { "7:7/Own_1", "7:7/Renamed_1", "7:8/Shared_3" },
+            Shown(service.ListBackedUpGrids(new long[] { 7 }))
+        );
+        Assert.Equal(
+            new[] { "77:77/Neighbor_2" },
+            Shown(service.ListBackedUpGrids(new long[] { 77 }))
+        );
+        Assert.Equal(
+            new[] { "8:8/Shared_3", "8:8/Sold_4", "8:999/Wreck_5" },
+            Shown(service.ListBackedUpGrids(new long[] { 8 }))
+        );
+        Assert.Empty(service.ListBackupFiles(new long[] { 7 }, "4"));
+        Assert.Single(service.ListBackupFiles(new long[] { 7 }, "3"));
+
+        // Every ship once, under the owner its folder names
+        var everyone = new long[] { 7, 8, 77 };
+        Assert.Equal(
+            new[]
+            {
+                "77:77/Neighbor_2",
+                "7:7/Own_1",
+                "7:7/Renamed_1",
+                "8:8/Shared_3",
+                "8:8/Sold_4",
+                "8:999/Wreck_5",
+            },
+            Shown(service.FindBackedUpGrids(everyone, "*")).OrderBy(x => x, StringComparer.Ordinal)
+        );
+        Assert.Equal(new[] { "8:8/Sold_4" }, Shown(service.FindBackedUpGrids(everyone, "sold")));
+        Assert.Empty(service.FindBackedUpGrids(new long[] { 7 }, "4"));
+    }
+
+    [Fact]
+    public async Task ListAndFindTakeAFewRoundTripsHoweverManyShipsThereAre()
+    {
+        var shared = Shared;
+        for (var owner = 1; owner <= 200; owner++)
+        for (var ship = 1; ship <= 5; ship++)
+        {
+            var id = owner * 100 + ship;
+            await shared.Put($"{owner}/Ship_{id}/a.sbc", Bytes("x"), Info(id, owner));
+        }
+        await shared.Put("2/Shared_9999/a.sbc", Bytes("x"), Info(9999, 2, 1));
+
+        var proxy = DispatchProxy.Create<ISharedStoreProvider, Listings>();
+        var listings = (Listings)(object)proxy;
+        listings.Inner = service;
+        listings.RoundTrip = TimeSpan.FromMilliseconds(220);
+        PluginStorage.UnregisterStoreProvider(service);
+        Assert.True(PluginStorage.RegisterStoreProvider(proxy));
+        try
+        {
+            var owners = Enumerable.Range(1, 200).Select(id => (long)id).ToList();
+            // One after the other these would be more than 200 round trips, 44 s
+            var limit = TimeSpan.FromSeconds(2);
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            Assert.Equal(6, rig.Service.ListBackedUpGrids(new long[] { 1 }).Count);
+            Assert.InRange(watch.Elapsed, TimeSpan.Zero, limit);
+            watch.Restart();
+            Assert.Single(rig.Service.FindBackedUpGrids(owners, "10003"));
+            Assert.InRange(watch.Elapsed, TimeSpan.Zero, limit);
         }
         finally
         {

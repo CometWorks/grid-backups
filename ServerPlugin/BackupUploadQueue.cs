@@ -271,11 +271,10 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
 
     public Task<IReadOnlyList<string>> Folders(string folder) => inner.Folders(folder);
 
-    public Task<IReadOnlyList<BackupEntry>> Backups(
-        string folder,
-        bool withInfo,
-        bool fresh = false
-    ) => inner.Backups(folder, withInfo, fresh);
+    public Task<IReadOnlyList<BackupEntry>> Backups(string folder, bool withInfo) =>
+        inner.Backups(folder, withInfo);
+
+    public Task<IReadOnlyList<(long Owner, long Grid)>> Markers() => inner.Markers();
 
     public Task<IReadOnlyList<long>> GridsOf(long identityId) => inner.GridsOf(identityId);
 
