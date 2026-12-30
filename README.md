@@ -21,20 +21,27 @@ folder) and sends it to the store in the background, in order. A backup is
 therefore taken while the storage can't be reached, for example while a region
 Host's link to the main Host is down; it survives a node restart and arrives
 when the storage is back. The queue holds at most `UploadQueueMegabytes` (2048).
-A node that stops first waits up to `UploadQueueStopSeconds` (30) for its queue to
-reach the storage, because only that node can read its queue. What is still queued
+A node that stops first waits up to `UploadQueueStopSeconds` (30) for the backups it
+has begun and for its queue to reach the storage, because only that node can read its queue. What is still queued
 then is logged as an error with the folder, and is sent when the node starts again
 with the same data folder. A node that is removed for good after such a stop keeps
-those backups on its disk.
+those backups on its disk. A cluster node that has drained ends without telling its
+plugins, so it does not wait: what is queued stays on its disk for the next start.
 When it is full a backup is refused and taken at a later scan. Listings, the
 owner index and the hourly deletion of old backups are answered from the
-storage service's index. No storage call runs on the game thread.
+storage service's index. No storage call runs on the game thread, except
+for a command typed into the server console, which waits for its answer.
+
+`list` and `find` ask for all the folders they need at once, so on a Host far from
+the storage they take a few network round trips, however many ships there are.
 
 At most four backups are serialized and queued at once, and a backup and its
 retention list only the grid's own folder. A backup the storage will never take
-(over the storage's blob limit, 256 MiB, or a file name over 255 bytes) is dropped from the
-queue with a warning that names it, and the ones behind it go on. Long player and
-grid names are cut to 200 bytes in the folder names.
+(over the storage's blob limit, 256 MiB, or under a name it refuses), or one whose queue
+files a power loss left empty or cut short, is moved to the queue's `set-aside` folder
+with a warning that names it, and the ones behind it go on. The newest five stay there.
+Only a storage that can't be reached makes the queue wait. Long player and grid names
+are cut to 200 bytes in the folder names, and a leading dot becomes `_`.
 
 The storage service needs Magnetar 2.4.3.13 or later (Plugin SDK contract 1.2).
 On an older Magnetar the plugin works as before on a plain server and on a
@@ -64,7 +71,7 @@ Important options:
 - Minimum and maximum minutes since last backup.
 - In a cluster, the seconds to hold backups after a node start, a partition load or handover, or a grid arrival (`ClusterSettleSeconds`).
 - In a cluster, the megabytes of backups a node may hold on its own disk while the shared storage can't be reached (`UploadQueueMegabytes`).
-- In a cluster, the seconds a stopping node waits for its queued backups to reach the shared storage (`UploadQueueStopSeconds`).
+- The seconds a stopping server waits for its running backups and, in a cluster, for its queued backups to reach the shared storage (`UploadQueueStopSeconds`).
 - Backup before concealment via public plugin entrypoint.
 - Backup when steady after a configured unchanged block-count duration.
 - Backup after a configured maximum block-count change.
@@ -110,7 +117,8 @@ plugin also keeps a loss log: each player-owned grid it backs up that leaves
 the world, with the cause (destroyed, deleted, cleanup, ground, merged,
 stored in Hangar or unknown), in the backup folder. Every big owner of a
 backup is recorded, so a grid is listed for each of them, by the companion
-operations and by `!gridbackup list`. See
+operations and by `!gridbackup list`. Someone who is in none of a grid's kept
+backups, such as a former owner, doesn't see it. See
 [docs/CompanionOperations.md](docs/CompanionOperations.md) for the JSON
 contract and how the causes are told apart.
 

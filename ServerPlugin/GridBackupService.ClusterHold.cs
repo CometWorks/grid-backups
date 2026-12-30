@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using PluginSdk.Clustering;
 
 namespace ServerPlugin;
@@ -28,7 +29,7 @@ public sealed partial class GridBackupService
         Environment.GetEnvironmentVariable("CLUSTER_GATEWAY_REGISTRY")
     );
     private PluginClusterClient cluster;
-    private bool stopping;
+    private volatile bool stopping;
     private DateTime servingSinceUtc = DateTime.MaxValue;
     private string nodeHold;
 
@@ -45,12 +46,29 @@ public sealed partial class GridBackupService
             return;
         stopping = true;
         NodeHold(DateTime.UtcNow);
-        FlushUploads();
+        var until = DateTime.UtcNow.AddSeconds(Config.UploadQueueStopSeconds);
+        FinishBackups(until);
+        FlushUploads(until);
+    }
+
+    // Backups already taken on but still waiting for a slot are only in this process's memory
+    private void FinishBackups(DateTime until)
+    {
+        var waiting = Volatile.Read(ref runningBackups);
+        if (waiting == 0)
+            return;
+        while (Volatile.Read(ref runningBackups) > 0 && DateTime.UtcNow < until)
+            Thread.Sleep(20);
+        var lost = Volatile.Read(ref runningBackups);
+        if (lost == 0)
+            plugin.Log.Info("Running backups finished before the stop", new { backups = waiting });
+        else
+            plugin.Log.Error("Backups lost in the stop: no time to write them", new { lost });
     }
 
     // A node that is drained or removed may never start again, and only it can read its upload queue:
     // the stop waits for the queued backups to reach the storage, for a bounded time
-    private void FlushUploads()
+    private void FlushUploads(DateTime until)
     {
         QueuedGridBackupStore queue;
         lock (rootLock)
@@ -59,7 +77,7 @@ public sealed partial class GridBackupService
             return;
 
         var waiting = queue.Pending;
-        if (queue.Flush(TimeSpan.FromSeconds(Config.UploadQueueStopSeconds)))
+        if (queue.Flush(until - DateTime.UtcNow))
         {
             plugin.Log.Info(
                 "Backup upload queue sent before the stop",

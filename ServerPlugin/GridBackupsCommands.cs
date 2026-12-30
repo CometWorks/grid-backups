@@ -422,7 +422,7 @@ public partial class GridBackupService
 {
     public IReadOnlyList<BackupGridEntry> ListBackedUpGrids(IEnumerable<long> ownerIds)
     {
-        var entries = EnumerateGridDirectories(ownerIds)
+        var entries = Wait(GridsOfOwners(Store, ownerIds.Distinct().ToList()))
             .OrderBy(entry => entry.OwnerName, StringComparer.OrdinalIgnoreCase)
             .ThenBy(entry => entry.GridFolderName, StringComparer.OrdinalIgnoreCase)
             .ToList();
@@ -441,8 +441,7 @@ public partial class GridBackupService
         string gridNameOrEntityId
     )
     {
-        var entries = EnumerateGridDirectories(ownerIds)
-            .Where(entry => MatchesGrid(entry.GridFolderName, gridNameOrEntityId))
+        var entries = Wait(FindGrids(Store, ownerIds, gridNameOrEntityId))
             .OrderByDescending(entry => entry.LatestBackupLocal)
             .ToList();
 
@@ -556,49 +555,124 @@ public partial class GridBackupService
         return RestoreBackupResult.Ok(backup.FilePath);
     }
 
-    // The grid folders in each owner's folder, and those of grids the owner is
-    // a big owner of in another owner's folder (the owner markers), each once
-    private IEnumerable<BackupGridEntry> EnumerateGridDirectories(IEnumerable<long> ownerIds)
+    // The grid folders in each owner's folder, and those in another owner's folder with a backup
+    // this owner is a big owner in, each once. The owner markers only say where to look: a marker
+    // outlives the backups it was written for, and the grid may be another player's by now.
+    private async Task<List<BackupGridEntry>> GridsOfOwners(
+        IGridBackupStore store,
+        IReadOnlyList<long> ownerIds
+    )
     {
-        var store = Store;
+        // Each asked as early as it can be: far from the storage every wait for an answer shows
+        var marked = AskAll(ownerIds, store.GridsOf);
+        var allFolders = GridFolders(store);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        Dictionary<long, List<string>> all = null;
-        foreach (var ownerId in ownerIds.Distinct())
-        {
-            var ownerFolder = PlayerFolderName(ownerId);
-            IEnumerable<string> dirs = Wait(store.Folders(ownerFolder))
-                .Select(grid => ownerFolder + "/" + grid);
-            var marked = Wait(store.GridsOf(ownerId));
-            if (marked.Count > 0)
-            {
-                all ??= GridDirectories();
-                dirs = dirs.Concat(
-                    marked.SelectMany(id =>
-                        all.TryGetValue(id, out var list) ? list : new List<string>()
-                    )
+        var own = new List<(long Owner, string Folder)>();
+        foreach (
+            var (owner, grids) in await AskAll(ownerIds, id => store.Folders(PlayerFolderName(id)))
+                .ConfigureAwait(false)
+        )
+        foreach (var grid in grids)
+            if (seen.Add(PlayerFolderName(owner) + "/" + grid))
+                own.Add((owner, PlayerFolderName(owner) + "/" + grid));
+        var ownEntries = Newest(store, own);
+
+        // A renamed or shared grid can have folders under more than one owner
+        var others = new List<(long Owner, string Folder)>();
+        var byGridId = ByGridId(await allFolders.ConfigureAwait(false));
+        foreach (var (owner, gridIds) in await marked.ConfigureAwait(false))
+        foreach (var gridId in gridIds)
+            if (byGridId.TryGetValue(gridId, out var list))
+                others.AddRange(
+                    list.Where(folder => !seen.Contains(folder)).Select(f => (owner, f))
                 );
-            }
-
-            foreach (var dir in dirs.ToList())
-            {
-                if (!seen.Add(dir))
-                    continue;
-
-                var latest = Wait(store.Backups(dir, withInfo: false)).FirstOrDefault();
-                if (latest == null)
-                    continue;
-
-                yield return new BackupGridEntry
-                {
-                    OwnerIdentityId = ownerId,
-                    OwnerName = GetOwnerDisplayName(ownerId),
-                    GridFolderName = dir.Substring(dir.IndexOf('/') + 1),
-                    LatestBackupLocal = latest.WrittenUtc.ToLocalTime(),
-                    Folder = dir,
-                };
-            }
-        }
+        var otherEntries = await WithBackupsOf(store, others).ConfigureAwait(false);
+        return (await ownEntries.ConfigureAwait(false)).Concat(otherEntries).ToList();
     }
+
+    // Of these folders of other owners, those with a backup the owner is a big owner in, each once
+    private async Task<List<BackupGridEntry>> WithBackupsOf(
+        IGridBackupStore store,
+        IEnumerable<(long Owner, string Folder)> grids
+    )
+    {
+        var asked = await AskAll(
+                grids.GroupBy(grid => grid.Folder, grid => grid.Owner),
+                group => store.Backups(group.Key, withInfo: true)
+            )
+            .ConfigureAwait(false);
+        var entries = new List<BackupGridEntry>();
+        foreach (var (group, backups) in asked)
+        foreach (var owner in group)
+            if (backups.Any(b => b.Info?.OwnerIdentityIds?.Contains(owner) == true))
+            {
+                entries.Add(GridEntry(owner, group.Key, backups[0]));
+                break;
+            }
+        return entries;
+    }
+
+    // The matching grid folders of all these owners. Names first, so only the matches are listed.
+    private async Task<List<BackupGridEntry>> FindGrids(
+        IGridBackupStore store,
+        IReadOnlyList<long> ownerIds,
+        string gridNameOrEntityId
+    )
+    {
+        var ownerOf = new Dictionary<string, long>();
+        foreach (var owner in ownerIds)
+            ownerOf.TryAdd(PlayerFolderName(owner), owner);
+
+        var matches = new List<(long Owner, string Folder)>();
+        var unknown = new List<string>();
+        foreach (var folder in await GridFolders(store).ConfigureAwait(false))
+        {
+            var slash = folder.IndexOf('/');
+            if (!MatchesGrid(folder.Substring(slash + 1), gridNameOrEntityId))
+                continue;
+            if (ownerOf.TryGetValue(folder.Substring(0, slash), out var owner))
+                matches.Add((owner, folder));
+            else
+                unknown.Add(folder);
+        }
+        var entries = Newest(store, matches);
+        if (unknown.Count == 0)
+            return await entries.ConfigureAwait(false);
+
+        // In the folder of an owner this server doesn't know: shown for a co-owner it does know
+        var known = new HashSet<long>(ownerIds);
+        var markedBy = (await store.Markers().ConfigureAwait(false))
+            .Where(marker => known.Contains(marker.Owner))
+            .ToLookup(marker => marker.Grid, marker => marker.Owner);
+        var others = unknown.SelectMany(folder =>
+            markedBy[TrailingNumber(folder)].Select(owner => (owner, folder))
+        );
+        var otherEntries = await WithBackupsOf(store, others).ConfigureAwait(false);
+        return (await entries.ConfigureAwait(false)).Concat(otherEntries).ToList();
+    }
+
+    // With the time of the newest backup in each folder; a folder without backups is left out
+    private async Task<List<BackupGridEntry>> Newest(
+        IGridBackupStore store,
+        IEnumerable<(long Owner, string Folder)> grids
+    ) =>
+        (
+            await AskAll(grids, grid => store.Backups(grid.Folder, withInfo: false))
+                .ConfigureAwait(false)
+        )
+            .Where(grid => grid.Answer.Count > 0)
+            .Select(grid => GridEntry(grid.Item.Owner, grid.Item.Folder, grid.Answer[0]))
+            .ToList();
+
+    private BackupGridEntry GridEntry(long owner, string folder, BackupEntry newest) =>
+        new BackupGridEntry
+        {
+            OwnerIdentityId = owner,
+            OwnerName = GetOwnerDisplayName(owner),
+            GridFolderName = folder.Substring(folder.IndexOf('/') + 1),
+            LatestBackupLocal = newest.WrittenUtc.ToLocalTime(),
+            Folder = folder,
+        };
 
     private IEnumerable<long> EnumerateKnownOwnerIds()
     {
