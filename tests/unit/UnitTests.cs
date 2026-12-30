@@ -455,6 +455,21 @@ public sealed class FileStoreTests : IDisposable
             Directory.Delete(root, true);
     }
 
+    [Fact]
+    public void ALongNameFitsAFileNameOnLinuxWithTheGridId()
+    {
+        string Name(string value) =>
+            (string)Rig.Call(typeof(GridBackupService), "SanitizeSegment", value, "Grid");
+        Assert.Equal(new string('\u8239', 60), Name(new string('\u8239', 60)));
+        Assert.Equal(new string('\u8239', 66), Name(new string('\u8239', 90)));
+        // No half of a surrogate pair stays at the end
+        var rocket = "\U0001F680";
+        Assert.Equal(
+            string.Concat(System.Linq.Enumerable.Repeat(rocket, 50)),
+            Name(string.Concat(System.Linq.Enumerable.Repeat(rocket, 60)))
+        );
+    }
+
     private static BackupInfo Info(long gridId, params long[] owners) =>
         new BackupInfo
         {

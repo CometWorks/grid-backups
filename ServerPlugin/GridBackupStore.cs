@@ -21,6 +21,13 @@ public sealed class BackupEntry
     public string Name => Key.Substring(Key.LastIndexOf('/') + 1);
 }
 
+/// <summary>The store will never take this write, however often it is sent (SE-3047).</summary>
+public sealed class BackupRefusedException : Exception
+{
+    public BackupRefusedException(string message)
+        : base(message) { }
+}
+
 /// <summary>
 /// Where the backups live (SE-2279). Keys are '/' separated paths below the backup root:
 /// <c>&lt;owner folder&gt;/&lt;grid folder&gt;/&lt;name&gt;.sbc</c>, the backupId of the companion
@@ -49,8 +56,11 @@ public interface IGridBackupStore
     /// <summary>The folders in a folder: "" lists the owner folders, an owner folder its grid folders.</summary>
     Task<IReadOnlyList<string>> Folders(string folder);
 
-    /// <summary>The backups in a grid folder, newest first, with their side files when withInfo.</summary>
-    Task<IReadOnlyList<BackupEntry>> Backups(string folder, bool withInfo);
+    /// <summary>
+    /// The backups in a grid folder, newest first, with their side files when withInfo. A listing that
+    /// belongs to a walk over many folders may be some seconds old; with fresh it is this folder now.
+    /// </summary>
+    Task<IReadOnlyList<BackupEntry>> Backups(string folder, bool withInfo, bool fresh = false);
 
     /// <summary>The grid ids the index has for this identity.</summary>
     Task<IReadOnlyList<long>> GridsOf(long identityId);
@@ -195,7 +205,11 @@ public sealed class FileGridBackupStore : IGridBackupStore
         return Task.FromResult(names);
     }
 
-    public Task<IReadOnlyList<BackupEntry>> Backups(string folder, bool withInfo)
+    public Task<IReadOnlyList<BackupEntry>> Backups(
+        string folder,
+        bool withInfo,
+        bool fresh = false
+    )
     {
         var dir = new DirectoryInfo(PathOf(folder));
         IReadOnlyList<BackupEntry> entries = dir.Exists

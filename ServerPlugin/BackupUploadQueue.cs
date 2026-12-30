@@ -15,7 +15,8 @@ namespace ServerPlugin;
 /// on a region host the link to the main host can be down, and a large backup takes seconds to
 /// cross it. The queue is a folder of the node's data root, so it survives a node restart, and it
 /// is bounded: when it is full a backup is refused and taken again at a later scan. Uploads go in
-/// order and are safe to repeat, as a backup's key is taken only once. Reads and deletes go
+/// order and are safe to repeat, as a backup's key is taken only once. A write the storage will never
+/// take is dropped with a warning, so it does not hold up the ones behind it. Reads and deletes go
 /// straight to the store.
 /// </summary>
 public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
@@ -193,9 +194,10 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
                 continue;
             }
 
+            Item item = null;
             try
             {
-                var item = Json.Read<Item>(File.ReadAllText(Path.Combine(next.FullName, Meta)));
+                item = Json.Read<Item>(File.ReadAllText(Path.Combine(next.FullName, Meta)));
                 var data = File.ReadAllBytes(Path.Combine(next.FullName, Data));
                 if (item.Kind == "backup")
                 {
@@ -225,11 +227,20 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
                     log?.Invoke("Backup upload queue: all sent", null);
                 stuck &= !empty;
             }
-            catch (Exception e) when (e is ArgumentException || e is Newtonsoft.Json.JsonException)
+            catch (Exception e)
+                when (e is BackupRefusedException
+                    || e is ArgumentException
+                    || e is Newtonsoft.Json.JsonException
+                )
             {
                 // A write that can never be sent must not block the ones behind it
-                log?.Invoke($"Backup upload queue: dropping the unreadable write {next.Name}", e);
                 long size = next.GetFiles().Sum(file => file.Length);
+                log?.Invoke(
+                    e is BackupRefusedException
+                        ? $"Backup upload queue: the storage refuses {item?.Key} ({size >> 10} KiB), dropping it"
+                        : $"Backup upload queue: dropping the unreadable write {next.Name}",
+                    e
+                );
                 next.Delete(true);
                 lock (sync)
                 {
@@ -260,8 +271,11 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
 
     public Task<IReadOnlyList<string>> Folders(string folder) => inner.Folders(folder);
 
-    public Task<IReadOnlyList<BackupEntry>> Backups(string folder, bool withInfo) =>
-        inner.Backups(folder, withInfo);
+    public Task<IReadOnlyList<BackupEntry>> Backups(
+        string folder,
+        bool withInfo,
+        bool fresh = false
+    ) => inner.Backups(folder, withInfo, fresh);
 
     public Task<IReadOnlyList<long>> GridsOf(long identityId) => inner.GridsOf(identityId);
 

@@ -148,12 +148,12 @@ public sealed class SharedStoreTests : IDisposable
         );
         Assert.Equal(new long[] { 1, 2 }, (await shared.GridsOf(8)).OrderBy(id => id));
 
-        // The snapshot doesn't hide this node's own writes: the retention counts a backup right
+        // A fresh listing sees past the snapshot: the retention counts a backup right
         // after it was stored
         Assert.True(
             await shared.Put("8/Other_2/2026_12_05_13_00_00_d.sbc", new byte[] { 1 }, null)
         );
-        Assert.Equal(2, (await shared.Backups("8/Other_2", withInfo: false)).Count);
+        Assert.Equal(2, (await shared.Backups("8/Other_2", withInfo: false, fresh: true)).Count);
         await shared.Delete("8/Other_2/2026_12_05_13_00_00_d.sbc");
         Assert.Single(await shared.Backups("8/Other_2", withInfo: false));
 
@@ -238,6 +238,7 @@ public sealed class SharedStoreTests : IDisposable
     private sealed class Flaky : IGridBackupStore
     {
         public volatile bool Down;
+        public string Refused;
         public readonly List<string> Puts = new();
         public readonly List<string> Records_ = new();
         public string Location => "flaky";
@@ -251,6 +252,8 @@ public sealed class SharedStoreTests : IDisposable
         public Task<bool> Put(string key, byte[] backup, BackupInfo info)
         {
             Reach();
+            if (key == Refused)
+                throw new BackupRefusedException("Too large for the storage (upload)");
             lock (Puts)
             {
                 if (Puts.Contains(key))
@@ -275,8 +278,11 @@ public sealed class SharedStoreTests : IDisposable
         public Task<IReadOnlyList<string>> Folders(string folder) =>
             throw new NotSupportedException();
 
-        public Task<IReadOnlyList<BackupEntry>> Backups(string folder, bool withInfo) =>
-            throw new NotSupportedException();
+        public Task<IReadOnlyList<BackupEntry>> Backups(
+            string folder,
+            bool withInfo,
+            bool fresh = false
+        ) => throw new NotSupportedException();
 
         public Task<IReadOnlyList<long>> GridsOf(long identityId) =>
             throw new NotSupportedException();
@@ -404,5 +410,104 @@ public sealed class SharedStoreTests : IDisposable
         await Until(() => queue.Pending.Count == 0, "the repeat to drain");
         Assert.Equal(3, inner.Puts.Count);
         queue.Dispose();
+    }
+
+    [Fact]
+    public async Task ARefusedBackupIsDroppedAndTheOnesBehindItArrive()
+    {
+        var inner = new Flaky { Refused = "7/Ship_1/a.sbc" };
+        var log = new List<string>();
+        var uploaded = new List<string>();
+        string folder = rig.Sub("refused-queue");
+        var queue = NewQueue(inner, folder, 1_000_000, log, uploaded);
+        Assert.True(await queue.Put("7/Ship_1/a.sbc", new byte[2048], Info(1, 7)));
+        Assert.True(await queue.Put("7/Ship_2/b.sbc", new byte[10], Info(2, 7)));
+        await Until(() => queue.Pending.Count == 0, "the queue to drain");
+        Assert.Equal(new[] { "7/Ship_2/b.sbc" }, inner.Puts);
+        Assert.Equal(new[] { "7/Ship_2/b.sbc" }, uploaded);
+        Assert.Equal(0, queue.Pending.Bytes);
+        Assert.Empty(Directory.GetDirectories(folder));
+        Assert.Contains(log, line => line.Contains("refuses 7/Ship_1/a.sbc (2 KiB)"));
+        Assert.DoesNotContain(log, line => line.Contains("not reachable"));
+        queue.Dispose();
+    }
+
+    [Fact]
+    public async Task NamesTheStorageCannotWriteAreRefusedForGood()
+    {
+        var info = Info(1, 7);
+        // 90 CJK characters are 270 bytes, a file name holds 255
+        await Assert.ThrowsAsync<BackupRefusedException>(() =>
+            Shared.Put($"7/{new string('\u8239', 90)}_1/a.sbc", Bytes("x"), info)
+        );
+        // Every name fits, the whole key with the plugin's folder is over 512 bytes
+        await Assert.ThrowsAsync<BackupRefusedException>(() =>
+            Shared.Put($"{new string('p', 220)}/{new string('g', 220)}/a.sbc", Bytes("x"), info)
+        );
+        Assert.True(await Shared.Put($"7/{new string('\u8239', 60)}_1/a.sbc", Bytes("x"), info));
+    }
+
+    // The service, with the prefixes it was asked to list
+    public class Listings : DispatchProxy
+    {
+        public ISharedStoreProvider Inner;
+        public readonly System.Collections.Concurrent.ConcurrentQueue<string> Asked = new();
+
+        protected override object Invoke(MethodInfo method, object[] args)
+        {
+            if (method.Name == nameof(ISharedStoreProvider.ListAsync))
+                Asked.Enqueue((string)args[0]);
+            return method.Invoke(Inner, args);
+        }
+    }
+
+    [Fact]
+    public async Task ARoundOfBackupsListsOnlyTheShipsOwnFolders()
+    {
+        var shared = Shared;
+        for (var n = 0; n < 40; n++)
+            Assert.True(await shared.Put($"7/Ship_{n}/a.sbc", Bytes("x"), Info(n, 7)));
+
+        var proxy = DispatchProxy.Create<ISharedStoreProvider, Listings>();
+        var listings = (Listings)(object)proxy;
+        listings.Inner = service;
+        PluginStorage.UnregisterStoreProvider(service);
+        Assert.True(PluginStorage.RegisterStoreProvider(proxy));
+        try
+        {
+            // What a backup and its retention ask, 40 ships at the same moment
+            await Task.WhenAll(
+                Enumerable
+                    .Range(0, 40)
+                    .Select(n =>
+                        Task.Run(async () =>
+                        {
+                            var folder = $"7/Ship_{n}";
+                            Assert.Single(await shared.Backups(folder, false, fresh: true));
+                            Assert.True(
+                                await shared.Put(folder + "/b.sbc", Bytes("x"), Info(n, 7))
+                            );
+                            Assert.Equal(
+                                2,
+                                (await shared.Backups(folder, false, fresh: true)).Count
+                            );
+                        })
+                    )
+            );
+            Assert.Equal(80, listings.Asked.Count);
+            Assert.All(listings.Asked, prefix => Assert.Contains("/7/Ship_", prefix));
+
+            // A walk over all of them at once fetches the index a single time
+            listings.Asked.Clear();
+            await Task.WhenAll(
+                Enumerable.Range(0, 40).Select(_ => Task.Run(() => shared.Folders("")))
+            );
+            Assert.Single(listings.Asked);
+        }
+        finally
+        {
+            PluginStorage.UnregisterStoreProvider(proxy);
+            PluginStorage.RegisterStoreProvider(service);
+        }
     }
 }
