@@ -335,7 +335,7 @@ public sealed class SharedStoreTests : IDisposable
     }
 
     private QueuedGridBackupStore NewQueue(
-        Flaky inner,
+        IGridBackupStore inner,
         string folder,
         long max,
         List<string> log,
@@ -357,6 +357,7 @@ public sealed class SharedStoreTests : IDisposable
         {
             lock (uploaded)
                 uploaded.Add(key);
+            return Task.CompletedTask;
         };
         return queue;
     }
@@ -436,6 +437,176 @@ public sealed class SharedStoreTests : IDisposable
         Assert.Single(Directory.GetDirectories(Path.Combine(folder, "set-aside")));
         Assert.Contains(log, line => line.Contains("refuses 7/Ship_1/a.sbc (2 KiB)"));
         Assert.DoesNotContain(log, line => line.Contains("not reachable"));
+        queue.Dispose();
+    }
+
+    // A store a round trip away, with what was in flight at once
+    private sealed class Far : IGridBackupStore
+    {
+        public volatile bool Down;
+        public int Now;
+        public int Most;
+        public int MostWhileDown;
+        public long BytesNow;
+        public long MostBytes;
+        public int LostAnswers;
+        public readonly List<string> Arrived = new();
+        public readonly HashSet<string> FoldersNow = new();
+        public string Overlap;
+
+        public string Location => "far";
+
+        public async Task<bool> Put(string key, byte[] backup, BackupInfo info)
+        {
+            var folder = key.Substring(0, key.LastIndexOf('/'));
+            var cut = Down;
+            lock (Arrived)
+            {
+                if (!FoldersNow.Add(folder))
+                    Overlap ??= folder;
+                Most = Math.Max(Most, ++Now);
+                if (cut)
+                    MostWhileDown = Math.Max(MostWhileDown, Now);
+                MostBytes = Math.Max(MostBytes, BytesNow += backup.Length);
+            }
+            await Task.Delay(50);
+            lock (Arrived)
+            {
+                Now--;
+                BytesNow -= backup.Length;
+                FoldersNow.Remove(folder);
+                if (cut)
+                    throw new IOException("Backup storage failed (write: Unavailable)");
+                var taken = Arrived.Contains(key);
+                if (!taken)
+                    Arrived.Add(key);
+                if (Down)
+                {
+                    // It has landed, but the link is gone before the answer
+                    LostAnswers++;
+                    throw new IOException("Backup storage failed (write: Timeout)");
+                }
+                return !taken;
+            }
+        }
+
+        public Task PutRecord(string kind, string name, object record) => Task.CompletedTask;
+
+        public Task<byte[]> Get(string key) => throw new NotSupportedException();
+
+        public Task Delete(string key) => throw new NotSupportedException();
+
+        public Task<IReadOnlyList<string>> Folders(string folder) =>
+            throw new NotSupportedException();
+
+        public Task<IReadOnlyList<BackupEntry>> Backups(string folder, bool withInfo) =>
+            throw new NotSupportedException();
+
+        public Task<IReadOnlyList<(long Owner, long Grid)>> Markers() =>
+            throw new NotSupportedException();
+
+        public Task<IReadOnlyList<long>> GridsOf(long identityId) =>
+            throw new NotSupportedException();
+
+        public Task<IReadOnlyList<T>> Records<T>(string kind)
+            where T : class => throw new NotSupportedException();
+
+        public Task<int> Sweep(DateTime cutoff) => throw new NotSupportedException();
+    }
+
+    private static async Task<List<string>> PutRound(
+        QueuedGridBackupStore queue,
+        int ships,
+        int bytes
+    )
+    {
+        var keys = new List<string>();
+        foreach (var file in new[] { "daily", "one", "two" })
+            for (var n = 0; n < ships; n++)
+            {
+                keys.Add($"7/Ship_{n}/{file}.sbc");
+                Assert.True(await queue.Put(keys[^1], new byte[bytes], Info(n, 7)));
+            }
+        return keys;
+    }
+
+    private static void SameFilesInOrderPerShip(List<string> put, List<string> arrived)
+    {
+        Assert.Equal(put.OrderBy(key => key), arrived.OrderBy(key => key));
+        foreach (var ship in put.GroupBy(key => key.Split('/')[1]))
+            Assert.Equal(ship, arrived.Where(key => key.Split('/')[1] == ship.Key));
+    }
+
+    [Fact]
+    public async Task AFewUploadsGoAtOnceAndThoseOfAShipInOrder()
+    {
+        var far = new Far();
+        var queue = NewQueue(far, rig.Sub("far-queue"), 100_000_000, new(), new());
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var put = await PutRound(queue, 40, 10);
+        await Until(() => queue.Pending.Count == 0, "the queue to drain");
+        // One after the other takes 120 x 50 ms
+        Assert.InRange(watch.ElapsedMilliseconds, 0, 3000);
+        Assert.Equal(8, far.Most);
+        Assert.Null(far.Overlap);
+        SameFilesInOrderPerShip(put, far.Arrived);
+        Assert.Equal(0, queue.Pending.Bytes);
+        queue.Dispose();
+    }
+
+    [Theory]
+    [InlineData(1_000_000, 4_000_000)]
+    [InlineData(6_000_000, 6_000_000)]
+    public async Task UploadsAtOnceAreBoundInBytes(int bytes, int most)
+    {
+        var far = new Far();
+        var queue = NewQueue(far, rig.Sub("large-queue"), 500_000_000, new(), new());
+        await PutRound(queue, 8, bytes);
+        await Until(() => queue.Pending.Count == 0, "the queue to drain");
+        Assert.InRange(far.MostBytes, bytes, most);
+        Assert.Equal(24, far.Arrived.Count);
+        queue.Dispose();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACutLinkLeavesTheSameFilesInTheSameOrder(bool restart)
+    {
+        var far = new Far();
+        var log = new List<string>();
+        var folder = rig.Sub("cut-queue");
+        var queue = NewQueue(far, folder, 100_000_000, log, new());
+        var put = await PutRound(queue, 40, 10);
+        await Until(() => far.Arrived.Count >= 20, "the first uploads");
+        far.Down = true;
+        await Until(() => far.Now == 0 && log.Count > 0, "the queue to notice");
+        await Task.Delay(300);
+        Assert.InRange(far.LostAnswers, 1, 8);
+        var waiting = queue.Pending.Count;
+        Assert.InRange(waiting, 1, 119);
+        if (restart)
+        {
+            queue.Dispose();
+            await Task.Delay(200);
+            queue = NewQueue(far, folder, 100_000_000, log, new());
+            Assert.Equal(waiting, queue.Pending.Count);
+            await Task.Delay(200);
+        }
+        // Only the first tries of a cut or a start go together, then one at a time
+        lock (far.Arrived)
+            far.MostWhileDown = 0;
+        await Task.Delay(400);
+        Assert.Equal(1, far.MostWhileDown);
+
+        far.Down = false;
+        await Until(() => queue.Pending.Count == 0, "the queue to drain");
+        SameFilesInOrderPerShip(put, far.Arrived);
+        Assert.Null(far.Overlap);
+        Assert.Equal(0, queue.Pending.Bytes);
+        Assert.Empty(Directory.GetDirectories(folder));
+        Assert.Equal(restart ? 2 : 1, log.Count(line => line.Contains("not reachable")));
+        await Until(() => log.Any(line => line.Contains("all sent")), "the notice");
         queue.Dispose();
     }
 
@@ -527,7 +698,7 @@ public sealed class SharedStoreTests : IDisposable
         await Until(() => queue.Pending.Count == 0, "the queue to drain");
         Assert.Equal(
             arrives ? new[] { "7/Ship_1/a.sbc", "7/Ship_2/b.sbc" } : new[] { "7/Ship_2/b.sbc" },
-            inner.Puts
+            inner.Puts.OrderBy(key => key)
         );
         Assert.Equal(!arrives, log.Any(line => line.Contains("failed 3 times")));
         queue.Dispose();

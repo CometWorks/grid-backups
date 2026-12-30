@@ -17,7 +17,8 @@ kept and nothing is converted.
 With the storage service a backup is written once under a unique name and never
 changed, so nodes need no locks. A node first writes a backup to an
 upload queue on its own disk (`GridBackupsUploadQueue` in the node's data
-folder) and sends it to the store in the background, in order. A backup is
+folder) and sends it to the store in the background: up to eight at once, at most
+4 MiB together unless a single one is larger, and those of one grid in order. A backup is
 therefore taken while the storage can't be reached, for example while a region
 Host's link to the main Host is down; it survives a node restart and arrives
 when the storage is back. The queue holds at most `UploadQueueMegabytes` (2048).
@@ -25,8 +26,9 @@ A node that stops first waits up to `UploadQueueStopSeconds` (30) for the backup
 has begun and for its queue to reach the storage, because only that node can read its queue. What is still queued
 then is logged as an error with the folder, and is sent when the node starts again
 with the same data folder. A node that is removed for good after such a stop keeps
-those backups on its disk. A cluster node that has drained ends without telling its
-plugins, so it does not wait: what is queued stays on its disk for the next start.
+those backups on its disk. A cluster node that is drained gives its plugins at most the
+cluster's `drain.pluginStopSeconds` (10). Clusters up to 0.4.53 don't have that setting
+and don't wait for the queue in a drain.
 When it is full a backup is refused and taken at a later scan. Listings, the
 owner index and the hourly deletion of old backups are answered from the
 storage service's index. No storage call runs on the game thread, except

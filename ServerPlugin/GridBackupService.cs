@@ -162,11 +162,12 @@ public sealed partial class GridBackupService
                     }
                 );
                 // Retention of the grid's folder once its new backup is there
-                queue.BackupUploaded += key =>
+                queue.BackupUploaded += async key =>
                 {
                     try
                     {
-                        CleanUpDirectory(shared, key.Substring(0, key.LastIndexOf('/')));
+                        await CleanUpDirectory(shared, key.Substring(0, key.LastIndexOf('/')))
+                            .ConfigureAwait(false);
                     }
                     catch (Exception ex)
                     {
@@ -614,7 +615,7 @@ public sealed partial class GridBackupService
 
                 // Behind the upload queue the retention runs when the backup has arrived
                 if (store is not QueuedGridBackupStore)
-                    CleanUpDirectory(store, gridFolder);
+                    Wait(CleanUpDirectory(store, gridFolder));
             }
 
             var backupUtc = DateTime.UtcNow;
@@ -808,12 +809,14 @@ public sealed partial class GridBackupService
     private static long GetOwnerIdentityId(MyCubeGrid grid) =>
         grid.BigOwners != null && grid.BigOwners.Count > 0 ? grid.BigOwners[0] : 0;
 
-    private void CleanUpDirectory(IGridBackupStore store, string gridFolder)
+    private async Task CleanUpDirectory(IGridBackupStore store, string gridFolder)
     {
         var normalCount = 0;
         var dailyCount = 0;
 
-        foreach (var entry in Wait(store.Backups(gridFolder, withInfo: false)))
+        foreach (
+            var entry in await store.Backups(gridFolder, withInfo: false).ConfigureAwait(false)
+        )
         {
             var isDaily = entry.Name.StartsWith(DailyPrefix, StringComparison.OrdinalIgnoreCase);
             if (
@@ -821,7 +824,7 @@ public sealed partial class GridBackupService
                     ? dailyCount++ >= Config.NumberOfDailyBackupSaves
                     : normalCount++ >= Config.NumberOfBackupSaves
             )
-                Wait(store.Delete(entry.Key));
+                await store.Delete(entry.Key).ConfigureAwait(false);
         }
     }
 
