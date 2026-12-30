@@ -543,11 +543,14 @@ public sealed class SharedStoreTests : IDisposable
         Assert.Contains(4, await store.GridsOf(7));
         // Renamed, both folders are its own
         await store.Put("7/Renamed_1/a.sbc", Bytes("x"), Info(1, 7));
+        // First 7's, later shared: an old folder of its own and a newer one under 8
+        await store.Put("7/Moved_6/a.sbc", Bytes("x"), Info(6, 7));
+        await store.Put("8/Moved_6/b.sbc", Bytes("x"), Info(6, 8, 7));
         // The folder of an owner this server doesn't know
         await store.Put("999/Wreck_5/a.sbc", Bytes("x"), Info(5, 999, 8));
 
         Assert.Equal(
-            new[] { "7:7/Own_1", "7:7/Renamed_1", "7:8/Shared_3" },
+            new[] { "7:7/Moved_6", "7:8/Moved_6", "7:7/Own_1", "7:7/Renamed_1", "7:8/Shared_3" },
             Shown(service.ListBackedUpGrids(new long[] { 7 }))
         );
         Assert.Equal(
@@ -555,11 +558,11 @@ public sealed class SharedStoreTests : IDisposable
             Shown(service.ListBackedUpGrids(new long[] { 77 }))
         );
         Assert.Equal(
-            new[] { "8:8/Shared_3", "8:8/Sold_4", "8:999/Wreck_5" },
+            new[] { "8:8/Moved_6", "8:8/Shared_3", "8:8/Sold_4", "8:999/Wreck_5" },
             Shown(service.ListBackedUpGrids(new long[] { 8 }))
         );
-        Assert.Empty(service.ListBackupFiles(new long[] { 7 }, "4"));
-        Assert.Single(service.ListBackupFiles(new long[] { 7 }, "3"));
+        Assert.Empty(service.ListBackupFiles(new long[] { 7 }, "Sold"));
+        Assert.Single(service.ListBackupFiles(new long[] { 7 }, "Shared"));
 
         // Every ship once, under the owner its folder names
         var everyone = new long[] { 7, 8, 77 };
@@ -567,8 +570,10 @@ public sealed class SharedStoreTests : IDisposable
             new[]
             {
                 "77:77/Neighbor_2",
+                "7:7/Moved_6",
                 "7:7/Own_1",
                 "7:7/Renamed_1",
+                "8:8/Moved_6",
                 "8:8/Shared_3",
                 "8:8/Sold_4",
                 "8:999/Wreck_5",
@@ -577,6 +582,14 @@ public sealed class SharedStoreTests : IDisposable
         );
         Assert.Equal(new[] { "8:8/Sold_4" }, Shown(service.FindBackedUpGrids(everyone, "sold")));
         Assert.Empty(service.FindBackedUpGrids(new long[] { 7 }, "4"));
+
+        // An owner folder that is new since the last command, and one that is gone
+        await store.Put("5/New_7/a.sbc", Bytes("x"), Info(7, 5));
+        await store.Delete("77/Neighbor_2/a.sbc");
+        Assert.Equal(
+            new[] { "5:5/New_7" },
+            Shown(service.FindBackedUpGrids(new long[] { 5, 77 }, "*"))
+        );
     }
 
     [Fact]

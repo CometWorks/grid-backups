@@ -563,27 +563,29 @@ public partial class GridBackupService
         IReadOnlyList<long> ownerIds
     )
     {
+        // Each asked as early as it can be: far from the storage every wait for an answer shows
         var marked = AskAll(ownerIds, store.GridsOf);
-        var folders = await GridFolders(store).ConfigureAwait(false);
-        var byOwnerFolder = folders.ToLookup(folder => folder.Substring(0, folder.IndexOf('/')));
-        var byGridId = ByGridId(folders);
-
+        var allFolders = GridFolders(store);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var own = new List<(long Owner, string Folder)>();
-        foreach (var owner in ownerIds)
-        foreach (var folder in byOwnerFolder[PlayerFolderName(owner)])
-            if (seen.Add(folder))
-                own.Add((owner, folder));
+        foreach (
+            var (owner, grids) in await AskAll(ownerIds, id => store.Folders(PlayerFolderName(id)))
+                .ConfigureAwait(false)
+        )
+        foreach (var grid in grids)
+            if (seen.Add(PlayerFolderName(owner) + "/" + grid))
+                own.Add((owner, PlayerFolderName(owner) + "/" + grid));
+        var ownEntries = Newest(store, own);
 
+        // A renamed or shared grid can have folders under more than one owner
         var others = new List<(long Owner, string Folder)>();
+        var byGridId = ByGridId(await allFolders.ConfigureAwait(false));
         foreach (var (owner, gridIds) in await marked.ConfigureAwait(false))
         foreach (var gridId in gridIds)
             if (byGridId.TryGetValue(gridId, out var list))
                 others.AddRange(
                     list.Where(folder => !seen.Contains(folder)).Select(f => (owner, f))
                 );
-
-        var ownEntries = Newest(store, own);
         var otherEntries = await WithBackupsOf(store, others).ConfigureAwait(false);
         return (await ownEntries.ConfigureAwait(false)).Concat(otherEntries).ToList();
     }
@@ -617,31 +619,34 @@ public partial class GridBackupService
         string gridNameOrEntityId
     )
     {
-        var markers = store.Markers();
-        var folders = await GridFolders(store).ConfigureAwait(false);
         var ownerOf = new Dictionary<string, long>();
         foreach (var owner in ownerIds)
             ownerOf.TryAdd(PlayerFolderName(owner), owner);
-        var known = new HashSet<long>(ownerIds);
-        var markedBy = (await markers.ConfigureAwait(false))
-            .Where(marker => known.Contains(marker.Owner))
-            .ToLookup(marker => marker.Grid, marker => marker.Owner);
 
         var matches = new List<(long Owner, string Folder)>();
-        var others = new List<(long Owner, string Folder)>();
-        foreach (var folder in folders)
+        var unknown = new List<string>();
+        foreach (var folder in await GridFolders(store).ConfigureAwait(false))
         {
             var slash = folder.IndexOf('/');
-            var name = folder.Substring(slash + 1);
-            if (!MatchesGrid(name, gridNameOrEntityId))
+            if (!MatchesGrid(folder.Substring(slash + 1), gridNameOrEntityId))
                 continue;
             if (ownerOf.TryGetValue(folder.Substring(0, slash), out var owner))
                 matches.Add((owner, folder));
-            // The folder of an owner this server doesn't know, of a grid with an owner it does
             else
-                others.AddRange(markedBy[TrailingNumber(name)].Select(id => (id, folder)));
+                unknown.Add(folder);
         }
         var entries = Newest(store, matches);
+        if (unknown.Count == 0)
+            return await entries.ConfigureAwait(false);
+
+        // In the folder of an owner this server doesn't know: shown for a co-owner it does know
+        var known = new HashSet<long>(ownerIds);
+        var markedBy = (await store.Markers().ConfigureAwait(false))
+            .Where(marker => known.Contains(marker.Owner))
+            .ToLookup(marker => marker.Grid, marker => marker.Owner);
+        var others = unknown.SelectMany(folder =>
+            markedBy[TrailingNumber(folder)].Select(owner => (owner, folder))
+        );
         var otherEntries = await WithBackupsOf(store, others).ConfigureAwait(false);
         return (await entries.ConfigureAwait(false)).Concat(otherEntries).ToList();
     }

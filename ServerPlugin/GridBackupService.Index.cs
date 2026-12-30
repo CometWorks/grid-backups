@@ -154,11 +154,20 @@ public sealed partial class GridBackupService
         return answers.ToList();
     }
 
+    // The owner folders of the last walk. The next one asks for their content together with the
+    // list of owner folders, a round trip earlier. Only a head start: what is shown is asked anew.
+    private IReadOnlyList<string> lastOwnerFolders = Array.Empty<string>();
+
     // Every grid folder of every owner folder: "<owner folder>/<grid folder>"
-    private static async Task<List<string>> GridFolders(IGridBackupStore store)
+    private async Task<List<string>> GridFolders(IGridBackupStore store)
     {
+        var known = lastOwnerFolders;
+        var knownFolders = AskAll(known, store.Folders);
         var owners = await store.Folders("").ConfigureAwait(false);
-        return (await AskAll(owners, store.Folders).ConfigureAwait(false))
+        var added = await AskAll(owners.Except(known), store.Folders).ConfigureAwait(false);
+        lastOwnerFolders = owners;
+        return (await knownFolders.ConfigureAwait(false))
+            .Concat(added)
             .SelectMany(owner => owner.Answer.Select(grid => owner.Item + "/" + grid))
             .ToList();
     }
