@@ -195,7 +195,7 @@ public class GridBackupsConfig : PluginConfig
     [IntOption(
         0,
         600,
-        "In a cluster: seconds a stopping node waits for its queued backups to reach the shared storage. What is left is sent when the node starts again.",
+        "Seconds a stopping server waits for its running backups and, in a cluster, for its queued backups to reach the shared storage. What is left in the queue is sent when the node starts again.",
         Parent = "retention"
     )]
     public int UploadQueueStopSeconds

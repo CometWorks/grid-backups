@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using PluginSdk;
@@ -36,6 +37,11 @@ public sealed partial class GridBackupService
     // Daily backups this process has written, by key
     private readonly ConcurrentDictionary<string, byte> dailies =
         new ConcurrentDictionary<string, byte>();
+
+    // Backups serialized and stored at once. A scan can find hundreds of grids due; without a limit each
+    // takes a pool thread and asks the storage at the same moment (SE-3047).
+    private const int ParallelBackups = 4;
+    private readonly SemaphoreSlim backupSlots = new SemaphoreSlim(ParallelBackups);
     private DateTime nextScanUtc = DateTime.MinValue;
     private int runningBackups;
     private DateTime lastCleanupUtc = DateTime.MinValue;
@@ -54,7 +60,12 @@ public sealed partial class GridBackupService
     private readonly object rootLock = new object();
     private (string Folder, bool Quasar, string Path) root;
 
-    private string BackupFolder => SanitizeSegment(Config.BackupFolderName, "GridBackups");
+    // A plain server's folder keeps a leading dot, or its backups would seem gone; the storage service
+    // does not take one
+    private string BackupFolder =>
+        PluginCluster.IsClusterProcess && StorageService != null
+            ? SanitizeSegment(Config.BackupFolderName, "GridBackups")
+            : SafeFileName(Config.BackupFolderName, "GridBackups");
 
     public string BackupRoot
     {
@@ -289,14 +300,16 @@ public sealed partial class GridBackupService
         if (respectMinDelay && !queuedGrids.TryAdd(primary, 0))
             return false;
         Interlocked.Increment(ref runningBackups);
-        Task.Run(() =>
+        Task.Run(async () =>
         {
+            await backupSlots.WaitAsync().ConfigureAwait(false);
             try
             {
                 BackupBuilders(ownerIdentity, grids, reason, respectMinDelay);
             }
             finally
             {
+                backupSlots.Release();
                 if (respectMinDelay)
                     queuedGrids.TryRemove(primary, out _);
                 Interlocked.Decrement(ref runningBackups);
@@ -470,14 +483,16 @@ public sealed partial class GridBackupService
 
         var owner = group.OwnerIdentityId;
         Interlocked.Increment(ref runningBackups);
-        Task.Run(() =>
+        Task.Run(async () =>
         {
+            await backupSlots.WaitAsync().ConfigureAwait(false);
             try
             {
                 BackupBuilders(owner, builders, reason, respectMinDelay: !force);
             }
             finally
             {
+                backupSlots.Release();
                 queuedGrids.TryRemove(group.PrimaryEntityId, out _);
                 Interlocked.Decrement(ref runningBackups);
             }
@@ -521,10 +536,14 @@ public sealed partial class GridBackupService
                 // What the folder holds, for the time since the grid's last backup by any node and for
                 // free names. A storage that can't be reached does not stop a backup: its key is unique,
                 // and the upload queue keeps it until the storage is back.
+                // A stopping node does not ask: all that counts then is to reach the queue in time.
                 IReadOnlyList<BackupEntry> existing;
                 try
                 {
-                    existing = Wait(store.Backups(gridFolder, withInfo: false));
+                    existing =
+                        stopping && store is QueuedGridBackupStore
+                            ? Array.Empty<BackupEntry>()
+                            : Wait(store.Backups(gridFolder, withInfo: false));
                 }
                 catch (IOException) when (store is QueuedGridBackupStore)
                 {
@@ -856,7 +875,15 @@ public sealed partial class GridBackupService
         return null;
     }
 
+    // A player's or grid's name as part of a folder name. Folders with a leading dot are the store's own:
+    // listings leave them out, and the storage service refuses a name that starts with ".~".
     private static string SanitizeSegment(string value, string fallback)
+    {
+        var name = SafeFileName(value, fallback);
+        return name[0] == '.' ? "_" + name.Substring(1) : name;
+    }
+
+    private static string SafeFileName(string value, string fallback)
     {
         if (string.IsNullOrWhiteSpace(value))
             return fallback;
@@ -878,6 +905,12 @@ public sealed partial class GridBackupService
             sanitized = "_" + sanitized;
         if (sanitized.Length > maxSegmentLength)
             sanitized = sanitized.Substring(0, maxSegmentLength).TrimEnd(' ', '.');
+        // A file name holds 255 bytes on Linux, and the id still follows (SE-3047)
+        const int maxSegmentBytes = 200;
+        while (Encoding.UTF8.GetByteCount(sanitized) > maxSegmentBytes)
+            sanitized = sanitized
+                .Substring(0, sanitized.Length - (char.IsLowSurrogate(sanitized[^1]) ? 2 : 1))
+                .TrimEnd(' ', '.');
 
         return string.IsNullOrWhiteSpace(sanitized) ? fallback : sanitized;
     }

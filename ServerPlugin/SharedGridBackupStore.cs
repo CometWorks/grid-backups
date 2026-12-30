@@ -23,8 +23,9 @@ public sealed class SharedGridBackupStore : IGridBackupStore
 {
     private const string OwnersFolder = ".owners";
 
-    // Reads of side files and records in flight at once
-    private const int Parallel = 16;
+    // Reads of side files and records in flight at once. They share one connection, so many at once
+    // cost a far node one round trip instead of one each.
+    private const int Parallel = 64;
 
     // Deletes per batch of a sweep
     private const int SweepBatch = 200;
@@ -55,6 +56,40 @@ public sealed class SharedGridBackupStore : IGridBackupStore
 
     private static string Sidecar(string key) => Path.ChangeExtension(key, ".json");
 
+    // Longest file name of the file systems the service keeps the entries on
+    private const int MaxNameBytes = 255;
+
+    // The SDK puts the plugin's own folder before every key and counts it
+    private static readonly int PluginPrefixBytes = Encoding.UTF8.GetByteCount(
+        $"plugins/{PluginStorage.FolderName(GridBackupService.PluginId)}/"
+    );
+
+    // The service reports a name its file system refuses like a storage out of reach (SE-3047), so
+    // what can never be written is recognized here
+    private string Writable(string key)
+    {
+        var full = K(key);
+        if (!SharedStore.ValidKey(full))
+            throw new BackupRefusedException("The storage does not take such a name");
+        if (full.Split('/').Any(part => Encoding.UTF8.GetByteCount(part) > MaxNameBytes))
+            throw new BackupRefusedException($"A name in the key is over {MaxNameBytes} bytes");
+        if (PluginPrefixBytes + Encoding.UTF8.GetByteCount(full) > SharedStore.MaxKeyBytes)
+            throw new BackupRefusedException($"The key is over {SharedStore.MaxKeyBytes} bytes");
+        return full;
+    }
+
+    // Invalid is not for good, as the names are checked before: the service also answers it for an upload
+    // it lost in a restart. The queue tries such a write a few times.
+    private static Exception Failed(string what, StoreCode code, string detail = null) =>
+        code switch
+        {
+            StoreCode.TooLarge => new BackupRefusedException($"Too large for the storage ({what})"),
+            StoreCode.Invalid => new InvalidOperationException(
+                $"The storage did not accept the {what}{(detail == null ? "" : ": " + detail)}"
+            ),
+            _ => Unreachable(what, code, detail),
+        };
+
     private static IOException Unreachable(string what, StoreCode code, string detail = null) =>
         new IOException(
             $"Backup storage failed ({what}: {code}{(detail == null ? "" : " " + detail)})"
@@ -64,18 +99,19 @@ public sealed class SharedGridBackupStore : IGridBackupStore
     {
         // The backup first, refused when its key is taken; then its side file and its owner markers. The
         // service applies them in this order, so a backup never has a side file of another one.
+        var full = Writable(key);
         var ops = new List<StoreOp>();
         if (backup.Length > SharedStore.MaxRecordBytes)
         {
             var staged = await store
-                .StageAsync(K(key), new MemoryStream(backup))
+                .StageAsync(full, new MemoryStream(backup))
                 .ConfigureAwait(false);
             if (!staged.Ok)
-                throw Unreachable("upload", staged.Code);
+                throw Failed("upload", staged.Code);
             ops.Add(StoreOp.Commit(staged, StoreCondition.Absent));
         }
         else
-            ops.Add(StoreOp.Put(K(key), backup, StoreCondition.Absent));
+            ops.Add(StoreOp.Put(full, backup, StoreCondition.Absent));
         if (info != null)
         {
             ops.Add(
@@ -96,13 +132,11 @@ public sealed class SharedGridBackupStore : IGridBackupStore
         }
 
         var result = await store.BatchAsync(ops).ConfigureAwait(false);
-        // This node's next listing shows what it wrote: the retention counts the new backup
-        Volatile.Write(ref snapshot, null);
         if (result.Ok)
             return true;
         if (result.Code == StoreCode.Conflict && result.FailedOp == 0)
             return false;
-        throw Unreachable("write", result.Code, result.Detail);
+        throw Failed("write", result.Code, result.Detail);
     }
 
     public async Task<byte[]> Get(string key)
@@ -129,63 +163,12 @@ public sealed class SharedGridBackupStore : IGridBackupStore
                 }
             )
             .ConfigureAwait(false);
-        Volatile.Write(ref snapshot, null);
         if (!result.Ok)
             throw Unreachable("delete", result.Code);
     }
 
-    // A walk over the owners (find, the companion's lists) asks for every owner's folders and markers,
-    // which would be a round trip each. A root listing, or the third listing within a second of the
-    // last, therefore fetches the whole index in one call, and for a few seconds the folders, backups
-    // and owner markers are answered from it. A backup taken meanwhile shows a few seconds later.
-    private static readonly TimeSpan SnapshotFor = TimeSpan.FromSeconds(10);
-    private Tuple<DateTime, IReadOnlyList<StoreEntry>> snapshot;
-    private long lastListing;
-    private int burst;
-
-    // Counts listings that follow each other closely; true from the third
-    private bool Walking()
-    {
-        long now = DateTime.UtcNow.Ticks;
-        long before = Interlocked.Exchange(ref lastListing, now);
-        if (now - before > TimeSpan.TicksPerSecond)
-            Volatile.Write(ref burst, 0);
-        return Interlocked.Increment(ref burst) >= 3;
-    }
-
-    // What a shallow listing of the folder would say, from the snapshot; null without a fresh one
-    private IReadOnlyList<StoreEntry> FromSnapshot(string folder)
-    {
-        var taken = Volatile.Read(ref snapshot);
-        if (taken == null || DateTime.UtcNow - taken.Item1 > SnapshotFor)
-            return null;
-        var prefix = folder == "" ? root : K(folder) + "/";
-        var entries = new List<StoreEntry>();
-        var folders = new HashSet<string>();
-        foreach (var entry in taken.Item2)
-        {
-            if (!entry.Key.StartsWith(prefix, StringComparison.Ordinal))
-                continue;
-            var slash = entry.Key.IndexOf('/', prefix.Length);
-            if (slash < 0)
-                entries.Add(entry);
-            else if (folders.Add(entry.Key.Substring(0, slash)))
-                entries.Add(new StoreEntry(entry.Key.Substring(0, slash), true, 0, default));
-        }
-        return entries;
-    }
-
     private async Task<IReadOnlyList<StoreEntry>> List(string folder, bool shallow)
     {
-        if (shallow && FromSnapshot(folder) == null && (Walking() || folder == ""))
-        {
-            var all = await store.ListAsync(root, false).ConfigureAwait(false);
-            if (!all.Ok)
-                throw Unreachable("listing", all.Code);
-            Volatile.Write(ref snapshot, Tuple.Create(DateTime.UtcNow, all.Entries));
-        }
-        if (shallow && FromSnapshot(folder) is { } known)
-            return known;
         var prefix = folder == "" ? root : K(folder) + "/";
         var listing = await store.ListAsync(prefix, shallow).ConfigureAwait(false);
         if (!listing.Ok)
@@ -219,7 +202,9 @@ public sealed class SharedGridBackupStore : IGridBackupStore
             })
             .ToList();
         if (withInfo)
-            await Each(
+            await GridBackupService
+                .Each(
+                    Parallel,
                     entries.Where(entry => sidecars.Contains(root + Sidecar(entry.Key))),
                     async entry =>
                         entry.Info = await ReadJson<BackupInfo>(root + Sidecar(entry.Key))
@@ -234,6 +219,18 @@ public sealed class SharedGridBackupStore : IGridBackupStore
             .Where(id => id != 0)
             .ToList();
 
+    public async Task<IReadOnlyList<(long Owner, long Grid)>> Markers() =>
+        (await List(OwnersFolder, shallow: false).ConfigureAwait(false))
+            .Select(entry => entry.Key.Split('/'))
+            .Select(parts =>
+                (
+                    long.TryParse(parts[^2], out var owner) ? owner : 0,
+                    long.TryParse(parts[^1], out var grid) ? grid : 0
+                )
+            )
+            .Where(marker => marker.Item2 != 0)
+            .ToList();
+
     private static string RecordFolder(string kind) =>
         kind switch
         {
@@ -244,12 +241,12 @@ public sealed class SharedGridBackupStore : IGridBackupStore
 
     public async Task PutRecord(string kind, string name, object record)
     {
-        var key = K($"{RecordFolder(kind)}/{Path.GetFileName(name)}.json");
+        var key = Writable($"{RecordFolder(kind)}/{Path.GetFileName(name)}.json");
         var put = await store
             .PutAsync(key, Encoding.UTF8.GetBytes(Json.Write(record)), StoreCondition.Any)
             .ConfigureAwait(false);
         if (!put.Ok)
-            throw Unreachable("record", put.Code);
+            throw Failed("record", put.Code);
     }
 
     public async Task<IReadOnlyList<T>> Records<T>(string kind)
@@ -259,7 +256,9 @@ public sealed class SharedGridBackupStore : IGridBackupStore
             .Where(e => !e.IsFolder && e.Key.EndsWith(".json", StringComparison.Ordinal))
             .ToList();
         // Only records not read before cost a call each
-        await Each(
+        await GridBackupService
+            .Each(
+                Parallel,
                 listed.Where(e =>
                     !records.TryGetValue(e.Key, out var known) || known.Written != e.ModifiedUtc
                 ),
@@ -295,33 +294,13 @@ public sealed class SharedGridBackupStore : IGridBackupStore
         }
     }
 
-    private static async Task Each<T>(IEnumerable<T> items, Func<T, Task> work)
-    {
-        using var slots = new SemaphoreSlim(Parallel);
-        await Task.WhenAll(
-                items.Select(async item =>
-                {
-                    await slots.WaitAsync().ConfigureAwait(false);
-                    try
-                    {
-                        await work(item).ConfigureAwait(false);
-                    }
-                    finally
-                    {
-                        slots.Release();
-                    }
-                })
-            )
-            .ConfigureAwait(false);
-    }
-
     public async Task<int> Sweep(DateTime cutoff)
     {
         // One listing of everything, from the index
         var all = await List("", shallow: false).ConfigureAwait(false);
         var keys = new HashSet<string>(all.Select(e => e.Key));
         var doomed = new List<string>();
-        var deleted = 0;
+        var count = 0;
         foreach (var entry in all.Where(e => e.ModifiedUtc < cutoff))
         {
             var relative = entry.Key.Substring(root.Length);
@@ -332,7 +311,7 @@ public sealed class SharedGridBackupStore : IGridBackupStore
                 && !relative.Split('/').Any(part => part.StartsWith("."))
             )
             {
-                deleted++;
+                count++;
                 doomed.Add(entry.Key);
                 foreach (var beside in new[] { Sidecar(entry.Key), entry.Key + "B5" })
                     if (keys.Contains(beside))
@@ -360,7 +339,7 @@ public sealed class SharedGridBackupStore : IGridBackupStore
             if (!result.Ok)
                 throw Unreachable("sweep", result.Code);
         }
-        return deleted;
+        return count;
     }
 }
 #endif

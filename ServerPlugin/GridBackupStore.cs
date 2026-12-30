@@ -21,6 +21,13 @@ public sealed class BackupEntry
     public string Name => Key.Substring(Key.LastIndexOf('/') + 1);
 }
 
+/// <summary>The store will never take this write, however often it is sent (SE-3047).</summary>
+public sealed class BackupRefusedException : Exception
+{
+    public BackupRefusedException(string message)
+        : base(message) { }
+}
+
 /// <summary>
 /// Where the backups live (SE-2279). Keys are '/' separated paths below the backup root:
 /// <c>&lt;owner folder&gt;/&lt;grid folder&gt;/&lt;name&gt;.sbc</c>, the backupId of the companion
@@ -54,6 +61,9 @@ public interface IGridBackupStore
 
     /// <summary>The grid ids the index has for this identity.</summary>
     Task<IReadOnlyList<long>> GridsOf(long identityId);
+
+    /// <summary>The whole index: every identity and grid id it has.</summary>
+    Task<IReadOnlyList<(long Owner, long Grid)>> Markers();
 
     /// <summary>A loss or restore record (kind "losses" or "restored").</summary>
     Task PutRecord(string kind, string name, object record);
@@ -229,6 +239,18 @@ public sealed class FileGridBackupStore : IGridBackupStore
                 .ToList()
             : new List<long>();
         return Task.FromResult(ids);
+    }
+
+    public async Task<IReadOnlyList<(long Owner, long Grid)>> Markers()
+    {
+        var owners = new DirectoryInfo(Path.Combine(Location, OwnersFolder));
+        var markers = new List<(long, long)>();
+        if (owners.Exists)
+            foreach (var folder in owners.GetDirectories())
+                if (long.TryParse(folder.Name, out var owner))
+                    foreach (var grid in await GridsOf(owner).ConfigureAwait(false))
+                        markers.Add((owner, grid));
+        return markers;
     }
 
     private string RecordFolder(string kind) =>
