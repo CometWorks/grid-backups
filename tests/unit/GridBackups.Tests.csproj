@@ -32,6 +32,15 @@
       <HintPath>$(Dedicated64Dir)VRage.Game.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <!-- MyCubeGrid, for the loss log -->
+    <Reference Include="Sandbox.Game">
+      <HintPath>$(Dedicated64Dir)Sandbox.Game.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="VRage">
+      <HintPath>$(Dedicated64Dir)VRage.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <!-- MyFileSystem, for the server's data folder -->
     <Reference Include="VRage.Library">
       <HintPath>$(Dedicated64Dir)VRage.Library.dll</HintPath>

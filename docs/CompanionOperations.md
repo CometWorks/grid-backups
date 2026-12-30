@@ -225,8 +225,10 @@ this way is not a loss, so its latest loss stays the one it was restored from.
 
 Each removal of a player-owned grid that Grid Backups backs up (seen by a
 backup scan with at least `MinBlocksForBackup` blocks) is a file in `.losses`
-in the backup folder. Grids handed over to another cluster node, and every
-grid when a world unloads, are not losses. How the causes are told apart:
+in the backup folder. Every grid when a world unloads is not a loss, and in a
+cluster neither is a grid that moves to another node or goes offline, nor the
+copy of another node's grid that this node shows and closes again. Only the
+node that has the grid notes its loss. How the causes are told apart:
 
 | Cause | How |
 |---|---|
