@@ -514,6 +514,126 @@ public sealed class SharedStoreTests : IDisposable
         public Task<int> Sweep(DateTime cutoff) => throw new NotSupportedException();
     }
 
+    // One link of a given speed that all calls share, first in first out, in a tenth of the real time:
+    // the storage answers after 22 ms, and what takes over 500 ms has timed out, but still lands
+    private sealed class SlowLink(double bytesPerSecond) : IGridBackupStore
+    {
+        private readonly System.Diagnostics.Stopwatch watch =
+            System.Diagnostics.Stopwatch.StartNew();
+        private double free;
+        public double Rate = bytesPerSecond;
+        public int Timeouts;
+        public int Now;
+        public int Most;
+        public readonly HashSet<string> Landed = new();
+
+        public string Location => "slow";
+
+        public async Task<bool> Put(string key, byte[] backup, BackupInfo info)
+        {
+            double took;
+            bool first;
+            lock (Landed)
+            {
+                Most = Math.Max(Most, ++Now);
+                var now = watch.Elapsed.TotalSeconds;
+                free = Math.Max(now, free) + backup.Length / Rate;
+                took = free - now + 0.022;
+                first = Landed.Add(key);
+            }
+            await Task.Delay(TimeSpan.FromSeconds(Math.Min(took, 0.5)));
+            lock (Landed)
+            {
+                Now--;
+                if (took <= 0.5)
+                    return first;
+                Timeouts++;
+            }
+            throw new IOException("Backup storage failed (write: Timeout)");
+        }
+
+        public Task PutRecord(string kind, string name, object record) => Task.CompletedTask;
+
+        public Task<byte[]> Get(string key) => throw new NotSupportedException();
+
+        public Task Delete(string key) => throw new NotSupportedException();
+
+        public Task<IReadOnlyList<string>> Folders(string folder) =>
+            throw new NotSupportedException();
+
+        public Task<IReadOnlyList<BackupEntry>> Backups(string folder, bool withInfo) =>
+            throw new NotSupportedException();
+
+        public Task<IReadOnlyList<(long Owner, long Grid)>> Markers() =>
+            throw new NotSupportedException();
+
+        public Task<IReadOnlyList<long>> GridsOf(long identityId) =>
+            throw new NotSupportedException();
+
+        public Task<IReadOnlyList<T>> Records<T>(string kind)
+            where T : class => throw new NotSupportedException();
+
+        public Task<int> Sweep(DateTime cutoff) => throw new NotSupportedException();
+    }
+
+    // Small backups first, which must not open the way for a burst of large ones
+    [Theory]
+    [InlineData(3, 1, 1)]
+    [InlineData(100, 4, 8)]
+    public async Task ASlowLinkIsSentNoMoreThanItCanAnswerInTime(int mbit, int least, int most)
+    {
+        var link = new SlowLink(mbit * 1e6 / 8 * 10);
+        var queue = new QueuedGridBackupStore(
+            link,
+            rig.Sub("slow-queue"),
+            () => 500_000_000,
+            (_, _) => { },
+            TimeSpan.FromSeconds(1.5),
+            TimeSpan.FromSeconds(0.5)
+        );
+        for (var n = 0; n < 40; n++)
+            await queue.Put($"7/Ship_{n}/a.sbc", new byte[2_500], Info(n, 7));
+        for (var n = 0; n < 12; n++)
+            await queue.Put($"7/Large_{n}/a.sbc", new byte[900_000], Info(100 + n, 7));
+        await Until(() => link.Landed.Count >= 42, "the first large ones");
+        lock (link.Landed)
+            link.Most = 0;
+        await Until(() => queue.Pending.Count == 0, "the queue to drain");
+        Assert.Equal(0, link.Timeouts);
+        Assert.Equal(52, link.Landed.Count);
+        Assert.InRange(link.Most, least, most);
+        queue.Dispose();
+    }
+
+    [Fact]
+    public async Task ALinkThatSlowsDownIsSentOneAtATimeAfterATimeout()
+    {
+        var link = new SlowLink(100e6 / 8 * 10);
+        var queue = new QueuedGridBackupStore(
+            link,
+            rig.Sub("slower-queue"),
+            () => 500_000_000,
+            (_, _) => { },
+            TimeSpan.FromSeconds(1.5),
+            TimeSpan.FromSeconds(0.5)
+        );
+        for (var n = 0; n < 30; n++)
+            await queue.Put($"7/Large_{n}/a.sbc", new byte[900_000], Info(100 + n, 7));
+        await Until(() => link.Landed.Count >= 12, "the fast part");
+        lock (link.Landed)
+            link.Rate = 3e6 / 8 * 10;
+        await Until(() => link.Timeouts > 0 && link.Now == 0, "the timeouts");
+        var burst = link.Timeouts;
+        Assert.InRange(burst, 1, 8);
+        lock (link.Landed)
+            link.Most = 0;
+        await Until(() => queue.Pending.Count == 0, "the queue to drain");
+        Assert.Equal(burst, link.Timeouts);
+        Assert.Equal(1, link.Most);
+        Assert.Equal(30, link.Landed.Count);
+        queue.Dispose();
+    }
+
     private static async Task<List<string>> PutRound(
         QueuedGridBackupStore queue,
         int ships,

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -35,10 +36,19 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
     // restart
     private const int MaxFailures = 3;
 
-    // Uploads at once, and the most bytes they may have together unless it is a single one. Small ones
-    // share a connection with the listings, on which the storage has to answer within 5 s.
+    // Uploads at once, and the most bytes they may have together unless it is a single one
     private const int Senders = 8;
     private const long MaxSending = 4 << 20;
+
+    // The uploads share the link, and the storage has to answer each within 5 s, or it is sent again. So
+    // the bytes sent at once start low, go up to twice what has arrived in FastPart of that time, and
+    // down when an upload takes SlowPart of it. After a failure one goes at a time until FastInARow
+    // were fast.
+    private const long FirstSending = 64 << 10;
+    private static readonly TimeSpan AnswerLimit = TimeSpan.FromSeconds(5);
+    private const double FastPart = 0.3;
+    private const double SlowPart = 0.5;
+    private const int FastInARow = 3;
     private static readonly TimeSpan Retry = TimeSpan.FromSeconds(15);
 
     private sealed class Item
@@ -60,6 +70,9 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
         public long Size;
         public string Lane;
         public int Failures;
+
+        // The bytes on the link when it was sent, its own included
+        public long SentWith;
     }
 
     private readonly IGridBackupStore inner;
@@ -78,6 +91,10 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
     private readonly HashSet<string> busy = new HashSet<string>();
     private long sending;
 
+    // The bytes that may be sent at once now, 0 after a failure, and the fast uploads since
+    private long window = FirstSending;
+    private int fastInARow;
+
     // The last try did not reach the storage; and the log says so, until the queue is empty again
     private bool down;
     private bool toldDown;
@@ -92,12 +109,15 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
     /// <param name="folder">On this node's disk, never a RAM disk: it holds whole backups</param>
     /// <param name="maxBytes">The most the queue may hold</param>
     /// <param name="log">A line for the log, with what failed when something did</param>
+    /// <param name="retry">Between tries of a storage out of reach</param>
+    /// <param name="answerLimit">The time the storage has to answer a write</param>
     public QueuedGridBackupStore(
         IGridBackupStore inner,
         string folder,
         Func<long> maxBytes,
         Action<string, Exception> log,
-        TimeSpan? retry = null
+        TimeSpan? retry = null,
+        TimeSpan? answerLimit = null
     )
     {
         this.inner = inner;
@@ -105,6 +125,7 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
         this.maxBytes = maxBytes;
         this.log = log;
         retryAfter = retry ?? Retry;
+        this.answerLimit = answerLimit ?? AnswerLimit;
         Directory.CreateDirectory(folder);
         foreach (
             var dir in new DirectoryInfo(folder)
@@ -139,6 +160,7 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
     }
 
     private readonly TimeSpan retryAfter;
+    private readonly TimeSpan answerLimit;
 
     public string Location => inner.Location;
 
@@ -275,13 +297,14 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
             for (var at = 0; at < waiting.Count; at++)
             {
                 var entry = waiting[at];
-                if (sending > 0 && sending + entry.Size > MaxSending)
+                if (sending > 0 && sending + entry.Size > window)
                     return null;
                 entry.Lane ??= ReadLane(entry);
                 if (!busy.Add(entry.Lane))
                     continue;
                 waiting.RemoveAt(at);
                 sending += entry.Size;
+                entry.SentWith = sending;
                 return entry;
             }
             return null;
@@ -307,15 +330,20 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
                 return true;
             }
 
+            var watch = Stopwatch.StartNew();
             if (record == null)
             {
                 // False: the key is taken, by this same write when its answer was lost before
                 await inner.Put(item.Key, data, item.Info).ConfigureAwait(false);
+                Arrived(entry, watch.Elapsed);
                 if (BackupUploaded != null)
                     await BackupUploaded(item.Key).ConfigureAwait(false);
             }
             else
+            {
                 await inner.PutRecord(item.RecordKind, item.Key, record).ConfigureAwait(false);
+                Arrived(entry, watch.Elapsed);
+            }
             dir.Delete(true);
             Done(entry, reached: true);
             return true;
@@ -339,6 +367,8 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
                 busy.Remove(entry.Lane);
                 sending -= entry.Size;
                 down = true;
+                window = 0;
+                fastInARow = 0;
                 first = !toldDown;
                 toldDown = true;
             }
@@ -349,6 +379,24 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
                     e
                 );
             return false;
+        }
+    }
+
+    // Sets what may be sent at once by the time an upload took
+    private void Arrived(Entry entry, TimeSpan took)
+    {
+        lock (sync)
+        {
+            if (took.TotalSeconds < answerLimit.TotalSeconds * FastPart)
+            {
+                fastInARow++;
+                if (window > 0 || fastInARow >= FastInARow)
+                    window = Math.Min(MaxSending, Math.Max(window, 2 * entry.SentWith));
+                return;
+            }
+            fastInARow = 0;
+            if (took.TotalSeconds > answerLimit.TotalSeconds * SlowPart)
+                window = Math.Min(window, entry.SentWith / 2);
         }
     }
 
@@ -366,7 +414,11 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
                 down = false;
             allSent = reached && toldDown && queued == 0;
             if (queued == 0)
+            {
                 toldDown = false;
+                // The link may be another one by the next round
+                window = FirstSending;
+            }
         }
         if (allSent)
             log?.Invoke("Backup upload queue: all sent", null);
