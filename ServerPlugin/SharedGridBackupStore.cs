@@ -69,6 +69,8 @@ public sealed class SharedGridBackupStore : IGridBackupStore
     private string Writable(string key)
     {
         var full = K(key);
+        if (!SharedStore.ValidKey(full))
+            throw new BackupRefusedException("The storage does not take such a name");
         if (full.Split('/').Any(part => Encoding.UTF8.GetByteCount(part) > MaxNameBytes))
             throw new BackupRefusedException($"A name in the key is over {MaxNameBytes} bytes");
         if (PluginPrefixBytes + Encoding.UTF8.GetByteCount(full) > SharedStore.MaxKeyBytes)
@@ -76,10 +78,17 @@ public sealed class SharedGridBackupStore : IGridBackupStore
         return full;
     }
 
+    // Invalid is not for good, as the names are checked before: the service also answers it for an upload
+    // it lost in a restart. The queue tries such a write a few times.
     private static Exception Failed(string what, StoreCode code, string detail = null) =>
-        code == StoreCode.TooLarge
-            ? new BackupRefusedException($"Too large for the storage ({what})")
-            : Unreachable(what, code, detail);
+        code switch
+        {
+            StoreCode.TooLarge => new BackupRefusedException($"Too large for the storage ({what})"),
+            StoreCode.Invalid => new InvalidOperationException(
+                $"The storage did not accept the {what}{(detail == null ? "" : ": " + detail)}"
+            ),
+            _ => Unreachable(what, code, detail),
+        };
 
     private static IOException Unreachable(string what, StoreCode code, string detail = null) =>
         new IOException(

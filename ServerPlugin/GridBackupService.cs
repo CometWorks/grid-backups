@@ -60,7 +60,12 @@ public sealed partial class GridBackupService
     private readonly object rootLock = new object();
     private (string Folder, bool Quasar, string Path) root;
 
-    private string BackupFolder => SanitizeSegment(Config.BackupFolderName, "GridBackups");
+    // A plain server's folder keeps a leading dot, or its backups would seem gone; the storage service
+    // does not take one
+    private string BackupFolder =>
+        PluginCluster.IsClusterProcess && StorageService != null
+            ? SanitizeSegment(Config.BackupFolderName, "GridBackups")
+            : SafeFileName(Config.BackupFolderName, "GridBackups");
 
     public string BackupRoot
     {
@@ -531,10 +536,14 @@ public sealed partial class GridBackupService
                 // What the folder holds, for the time since the grid's last backup by any node and for
                 // free names. A storage that can't be reached does not stop a backup: its key is unique,
                 // and the upload queue keeps it until the storage is back.
+                // A stopping node does not ask: all that counts then is to reach the queue in time.
                 IReadOnlyList<BackupEntry> existing;
                 try
                 {
-                    existing = Wait(store.Backups(gridFolder, withInfo: false));
+                    existing =
+                        stopping && store is QueuedGridBackupStore
+                            ? Array.Empty<BackupEntry>()
+                            : Wait(store.Backups(gridFolder, withInfo: false));
                 }
                 catch (IOException) when (store is QueuedGridBackupStore)
                 {
@@ -866,7 +875,15 @@ public sealed partial class GridBackupService
         return null;
     }
 
+    // A player's or grid's name as part of a folder name. Folders with a leading dot are the store's own:
+    // listings leave them out, and the storage service refuses a name that starts with ".~".
     private static string SanitizeSegment(string value, string fallback)
+    {
+        var name = SafeFileName(value, fallback);
+        return name[0] == '.' ? "_" + name.Substring(1) : name;
+    }
+
+    private static string SafeFileName(string value, string fallback)
     {
         if (string.IsNullOrWhiteSpace(value))
             return fallback;

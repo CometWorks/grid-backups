@@ -15,8 +15,9 @@ namespace ServerPlugin;
 /// on a region host the link to the main host can be down, and a large backup takes seconds to
 /// cross it. The queue is a folder of the node's data root, so it survives a node restart, and it
 /// is bounded: when it is full a backup is refused and taken again at a later scan. Uploads go in
-/// order and are safe to repeat, as a backup's key is taken only once. A write the storage will never
-/// take is dropped with a warning, so it does not hold up the ones behind it. Reads and deletes go
+/// order and are safe to repeat, as a backup's key is taken only once. Only a storage out of reach
+/// makes the queue wait: a write the storage will never take, or one this disk no longer holds whole,
+/// is set aside with a warning, so it does not hold up the ones behind it. Reads and deletes go
 /// straight to the store.
 /// </summary>
 public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
@@ -24,6 +25,14 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
     private const string Meta = "item.json";
     private const string Data = "data.bin";
     private const string Unfinished = ".tmp-";
+
+    // Writes set aside, in the queue's folder, and how many of them stay there
+    private const string AsideFolder = "set-aside";
+    private const int KeptAside = 5;
+
+    // Tries of a write the storage answers with an error that can pass, such as an upload it lost in a
+    // restart
+    private const int MaxFailures = 3;
     private static readonly TimeSpan Retry = TimeSpan.FromSeconds(15);
 
     private sealed class Item
@@ -33,6 +42,9 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
         public string Key { get; set; }
         public string RecordKind { get; set; }
         public BackupInfo Info { get; set; }
+
+        // The size of the data file, 0 in a write queued before this was kept
+        public long Bytes { get; set; }
     }
 
     private readonly IGridBackupStore inner;
@@ -46,6 +58,11 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
     private int queued;
     private long sequence;
     private bool stuck;
+
+    // The write at the head of the queue and how often it failed, and writes that could not be moved away
+    private string trying;
+    private int failures;
+    private readonly HashSet<string> passed = new HashSet<string>();
 
     /// <summary>A backup reached the store: its key. Called on a worker.</summary>
     public event Action<string> BackupUploaded;
@@ -75,8 +92,10 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
                 dir.Delete(true);
                 continue;
             }
+            if (!IsQueued(dir.Name))
+                continue;
             queued++;
-            queuedBytes += dir.GetFiles().Sum(file => file.Length);
+            queuedBytes += SizeOf(dir);
         }
         if (queued > 0)
             log?.Invoke(
@@ -125,6 +144,7 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
 
     private void Enqueue(Item item, byte[] data)
     {
+        item.Bytes = data.Length;
         string name;
         lock (sync)
         {
@@ -183,70 +203,75 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
     {
         while (!stop.IsCancellationRequested)
         {
-            var next = new DirectoryInfo(folder)
-                .GetDirectories()
-                .Where(dir => !dir.Name.StartsWith(Unfinished))
-                .OrderBy(dir => dir.Name, StringComparer.Ordinal)
-                .FirstOrDefault();
-            if (next == null)
-            {
-                await wake.WaitAsync(stop.Token).ContinueWith(_ => { }).ConfigureAwait(false);
-                continue;
-            }
-
+            DirectoryInfo next = null;
+            string error = null;
+            Exception cause = null;
             Item item = null;
             try
             {
-                item = Json.Read<Item>(File.ReadAllText(Path.Combine(next.FullName, Meta)));
-                var data = File.ReadAllBytes(Path.Combine(next.FullName, Data));
-                if (item.Kind == "backup")
+                next = new DirectoryInfo(folder)
+                    .GetDirectories()
+                    .Where(dir => IsQueued(dir.Name) && !passed.Contains(dir.Name))
+                    .OrderBy(dir => dir.Name, StringComparer.Ordinal)
+                    .FirstOrDefault();
+                if (next == null)
                 {
-                    // False: the key is taken, by this same write when its answer was lost before
-                    await inner.Put(item.Key, data, item.Info).ConfigureAwait(false);
-                    BackupUploaded?.Invoke(item.Key);
+                    await wake.WaitAsync(stop.Token).ContinueWith(_ => { }).ConfigureAwait(false);
+                    continue;
                 }
-                else
-                    await inner
-                        .PutRecord(
-                            item.RecordKind,
-                            item.Key,
-                            JToken.Parse(Encoding.UTF8.GetString(data))
-                        )
-                        .ConfigureAwait(false);
 
-                long size = next.GetFiles().Sum(file => file.Length);
-                next.Delete(true);
-                bool empty;
-                lock (sync)
+                if (next.Name != trying)
+                    (trying, failures) = (next.Name, 0);
+                byte[] data = null;
+                JToken record = null;
+                try
                 {
-                    queued--;
-                    queuedBytes = Math.Max(0, queuedBytes - size);
-                    empty = queued == 0;
+                    (item, data, record) = ReadQueued(next);
                 }
-                if (stuck && empty)
-                    log?.Invoke("Backup upload queue: all sent", null);
-                stuck &= !empty;
+                catch (Exception e)
+                    when (e is IOException
+                        || e is InvalidDataException
+                        || e is UnauthorizedAccessException
+                        || e is Newtonsoft.Json.JsonException
+                    )
+                {
+                    error = $"the write {next.Name} is not readable";
+                    cause = e;
+                }
+
+                if (error == null)
+                {
+                    if (record == null)
+                    {
+                        // False: the key is taken, by this same write when its answer was lost before
+                        await inner.Put(item.Key, data, item.Info).ConfigureAwait(false);
+                        BackupUploaded?.Invoke(item.Key);
+                    }
+                    else
+                        await inner
+                            .PutRecord(item.RecordKind, item.Key, record)
+                            .ConfigureAwait(false);
+
+                    long size = SizeOf(next);
+                    next.Delete(true);
+                    if (Left(size) && stuck)
+                    {
+                        log?.Invoke("Backup upload queue: all sent", null);
+                        stuck = false;
+                    }
+                    continue;
+                }
+            }
+            catch (Exception e) when (e is BackupRefusedException || e is ArgumentException)
+            {
+                error = $"the storage refuses {item?.Key}";
+                cause = e;
             }
             catch (Exception e)
-                when (e is BackupRefusedException
-                    || e is ArgumentException
-                    || e is Newtonsoft.Json.JsonException
-                )
+                when (next != null && !(e is IOException) && ++failures >= MaxFailures)
             {
-                // A write that can never be sent must not block the ones behind it
-                long size = next.GetFiles().Sum(file => file.Length);
-                log?.Invoke(
-                    e is BackupRefusedException
-                        ? $"Backup upload queue: the storage refuses {item?.Key} ({size >> 10} KiB), dropping it"
-                        : $"Backup upload queue: dropping the unreadable write {next.Name}",
-                    e
-                );
-                next.Delete(true);
-                lock (sync)
-                {
-                    queued--;
-                    queuedBytes = Math.Max(0, queuedBytes - size);
-                }
+                error = $"{item?.Key} failed {failures} times";
+                cause = e;
             }
             catch (Exception e)
             {
@@ -261,9 +286,73 @@ public sealed class QueuedGridBackupStore : IGridBackupStore, IDisposable
                 await wake.WaitAsync(retryAfter, stop.Token)
                     .ContinueWith(_ => { })
                     .ConfigureAwait(false);
+                continue;
             }
+
+            SetAside(next, error, cause);
         }
     }
+
+    private static (Item Item, byte[] Data, JToken Record) ReadQueued(DirectoryInfo dir)
+    {
+        // A host that lost power can leave files that are empty or cut short: they are not synced
+        var item = Json.Read<Item>(File.ReadAllText(Path.Combine(dir.FullName, Meta)));
+        if (string.IsNullOrEmpty(item?.Key))
+            throw new InvalidDataException($"{Meta} is empty");
+        var data = File.ReadAllBytes(Path.Combine(dir.FullName, Data));
+        if (data.Length == 0 || item.Bytes != 0 && item.Bytes != data.Length)
+            throw new InvalidDataException($"{Data} has {data.Length} of {item.Bytes} bytes");
+        return (
+            item,
+            data,
+            item.Kind == "backup" ? null : JToken.Parse(Encoding.UTF8.GetString(data))
+        );
+    }
+
+    // A write that can never be sent must not block the ones behind it
+    private void SetAside(DirectoryInfo dir, string error, Exception cause)
+    {
+        long size = 0;
+        var kept = Path.Combine(folder, AsideFolder);
+        try
+        {
+            size = SizeOf(dir);
+            Directory.CreateDirectory(kept);
+            Directory.Move(dir.FullName, Path.Combine(kept, dir.Name));
+            foreach (
+                var old in new DirectoryInfo(kept)
+                    .GetDirectories()
+                    .OrderByDescending(d => d.Name, StringComparer.Ordinal)
+                    .Skip(KeptAside)
+            )
+                old.Delete(true);
+        }
+        catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+        {
+            // It stays where it is, and this process does not try it again
+            passed.Add(dir.Name);
+            log?.Invoke($"Backup upload queue: {dir.Name} can't be moved to {kept}", e);
+        }
+        if (Left(size))
+            stuck = false;
+        log?.Invoke($"Backup upload queue: {error} ({size >> 10} KiB), set aside in {kept}", cause);
+    }
+
+    // One write less in the queue; true when it was the last one
+    private bool Left(long size)
+    {
+        lock (sync)
+        {
+            queued--;
+            queuedBytes = Math.Max(0, queuedBytes - size);
+            return queued == 0;
+        }
+    }
+
+    private static bool IsQueued(string name) =>
+        name != AsideFolder && !name.StartsWith(Unfinished);
+
+    private static long SizeOf(DirectoryInfo dir) => dir.GetFiles().Sum(file => file.Length);
 
     public Task<byte[]> Get(string key) => inner.Get(key);
 

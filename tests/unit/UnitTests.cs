@@ -414,6 +414,7 @@ public sealed class FileTests : IDisposable
     [InlineData("Alpha station_123", "Alpha station_123", true)]
     [InlineData("Odd_name_x__7", "Odd:name/x?", true)]
     [InlineData("Odd_name_x__7", "", false)]
+    [InlineData("_~Ship_7", ".~Ship", true)]
     public void GridNameMatching(string folder, string pattern, bool matches) =>
         Assert.Equal(
             matches,
@@ -430,6 +431,9 @@ public sealed class FileTests : IDisposable
     [InlineData("tab\there", "tab_here")]
     [InlineData("", "Grid")]
     [InlineData("...", "Grid")]
+    [InlineData(".~Ship", "_~Ship")]
+    [InlineData(" .Ship", "_Ship")]
+    [InlineData("Ship.~1", "Ship.~1")]
     public void SafeFolderNames(string name, string folder) =>
         Assert.Equal(folder, Rig.Call(typeof(GridBackupService), "SanitizeSegment", name, "Grid"));
 

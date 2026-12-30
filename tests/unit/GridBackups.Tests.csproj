@@ -27,6 +27,11 @@
       <HintPath>$(Dedicated64Dir)VRage.Math.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <!-- Object builders, for a backup from the hooks -->
+    <Reference Include="VRage.Game">
+      <HintPath>$(Dedicated64Dir)VRage.Game.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <!-- MyFileSystem, for the server's data folder -->
     <Reference Include="VRage.Library">
       <HintPath>$(Dedicated64Dir)VRage.Library.dll</HintPath>

@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using PluginSdk.Clustering;
 using PluginSdk.Storage;
 using ServerPlugin;
+using VRage.Game;
 using Xunit;
 
 namespace GridBackups.Tests;
@@ -239,6 +240,10 @@ public sealed class SharedStoreTests : IDisposable
     {
         public volatile bool Down;
         public string Refused;
+
+        // Answers "invalid" to this key so many times
+        public string Invalid;
+        public int InvalidTimes;
         public readonly List<string> Puts = new();
         public readonly List<string> Records_ = new();
         public string Location => "flaky";
@@ -254,6 +259,8 @@ public sealed class SharedStoreTests : IDisposable
             Reach();
             if (key == Refused)
                 throw new BackupRefusedException("Too large for the storage (upload)");
+            if (key == Invalid && InvalidTimes-- > 0)
+                throw new InvalidOperationException("unknown upload");
             lock (Puts)
             {
                 if (Puts.Contains(key))
@@ -413,7 +420,7 @@ public sealed class SharedStoreTests : IDisposable
     }
 
     [Fact]
-    public async Task ARefusedBackupIsDroppedAndTheOnesBehindItArrive()
+    public async Task ARefusedBackupIsSetAsideAndTheOnesBehindItArrive()
     {
         var inner = new Flaky { Refused = "7/Ship_1/a.sbc" };
         var log = new List<string>();
@@ -426,10 +433,162 @@ public sealed class SharedStoreTests : IDisposable
         Assert.Equal(new[] { "7/Ship_2/b.sbc" }, inner.Puts);
         Assert.Equal(new[] { "7/Ship_2/b.sbc" }, uploaded);
         Assert.Equal(0, queue.Pending.Bytes);
-        Assert.Empty(Directory.GetDirectories(folder));
+        Assert.Single(Directory.GetDirectories(Path.Combine(folder, "set-aside")));
         Assert.Contains(log, line => line.Contains("refuses 7/Ship_1/a.sbc (2 KiB)"));
         Assert.DoesNotContain(log, line => line.Contains("not reachable"));
         queue.Dispose();
+    }
+
+    [Theory]
+    [InlineData("7/.~Ship_1/a.sbc")]
+    [InlineData(".~Bob_7/Ship_1/a.sbc")]
+    public async Task ANameTheStorageRefusesDoesNotBlockTheQueue(string refused)
+    {
+        Assert.True(await Queue.Put(refused, Bytes("x"), Info(1, 7)));
+        for (var n = 2; n < 5; n++)
+            Assert.True(await Queue.Put($"7/Ship_{n}/a.sbc", Bytes("x"), Info(n, 7)));
+        await Until(() => Queue.Pending.Count == 0, "the queue to drain");
+        Assert.Equal(
+            new[] { "Ship_2", "Ship_3", "Ship_4" },
+            (await Queue.Folders("7")).OrderBy(name => name)
+        );
+        Assert.Single(Directory.GetDirectories(Path.Combine(Queue.Folder, "set-aside")));
+    }
+
+    [Theory]
+    [InlineData(".~Ship")]
+    [InlineData(".Ship")]
+    public async Task AShipWhoseNameStartsWithADotIsStoredListedAndSwept(string name)
+    {
+        var folder = (string)Rig.Call(typeof(GridBackupService), "GridFolderName", name, 1L);
+        Assert.True(await Queue.Put($"7/{folder}/a.sbc", Bytes("x"), Info(1, 7)));
+        await Until(() => Queue.Pending.Count == 0, "the queue to drain");
+        Assert.Equal(new[] { folder }, await Queue.Folders("7"));
+        Assert.Single(await Queue.Backups("7/" + folder, false));
+        Assert.Equal(1, await Queue.Sweep(DateTime.UtcNow.AddDays(1)));
+    }
+
+    [Theory]
+    [InlineData("item.json", 0)]
+    [InlineData("item.json", 20)]
+    [InlineData("data.bin", 0)]
+    [InlineData("data.bin", 20)]
+    [InlineData("item.json", -1)]
+    [InlineData("data.bin", -1)]
+    public async Task AQueueFileAPowerLossBrokeDoesNotBlockTheQueue(string file, int length)
+    {
+        var inner = new Flaky { Down = true };
+        var log = new List<string>();
+        var uploaded = new List<string>();
+        string folder = rig.Sub("broken-queue");
+        var queue = NewQueue(inner, folder, 1_000_000, log, uploaded);
+        Assert.True(await queue.Put("7/Ship_1/a.sbc", new byte[2048], Info(1, 7)));
+        Assert.True(await queue.Put("7/Ship_2/b.sbc", new byte[10], Info(2, 7)));
+        queue.Dispose();
+        await Task.Delay(200);
+        var first = Directory
+            .GetDirectories(folder)
+            .OrderBy(d => d, StringComparer.Ordinal)
+            .First();
+        if (length < 0)
+            File.Delete(Path.Combine(first, file));
+        else
+            using (var stream = File.OpenWrite(Path.Combine(first, file)))
+                stream.SetLength(length);
+
+        inner.Down = false;
+        queue = NewQueue(inner, folder, 1_000_000, log, uploaded);
+        await Until(() => queue.Pending.Count == 0, "the queue to drain");
+        Assert.Equal(new[] { "7/Ship_2/b.sbc" }, inner.Puts);
+        Assert.Equal(0, queue.Pending.Bytes);
+        var aside = Path.Combine(folder, "set-aside", Path.GetFileName(first));
+        Assert.True(Directory.Exists(aside));
+        Assert.Contains(log, line => line.Contains("not readable") && line.Contains("set-aside"));
+        queue.Dispose();
+
+        // What was set aside is not queued again at the next start
+        queue = NewQueue(inner, folder, 1_000_000, log, uploaded);
+        Assert.Equal(0, queue.Pending.Count);
+        Assert.True(Directory.Exists(aside));
+        queue.Dispose();
+    }
+
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(100, false)]
+    public async Task AnUploadTheServiceLostIsSentAgainButNotForever(int times, bool arrives)
+    {
+        var inner = new Flaky { Invalid = "7/Ship_1/a.sbc", InvalidTimes = times };
+        var log = new List<string>();
+        var uploaded = new List<string>();
+        var queue = NewQueue(inner, rig.Sub("lost-upload"), 1_000_000, log, uploaded);
+        Assert.True(await queue.Put("7/Ship_1/a.sbc", new byte[10], Info(1, 7)));
+        Assert.True(await queue.Put("7/Ship_2/b.sbc", new byte[10], Info(2, 7)));
+        await Until(() => queue.Pending.Count == 0, "the queue to drain");
+        Assert.Equal(
+            arrives ? new[] { "7/Ship_1/a.sbc", "7/Ship_2/b.sbc" } : new[] { "7/Ship_2/b.sbc" },
+            inner.Puts
+        );
+        Assert.Equal(!arrives, log.Any(line => line.Contains("failed 3 times")));
+        queue.Dispose();
+    }
+
+    [Fact]
+    public async Task OnlyTheNewestWritesSetAsideAreKept()
+    {
+        for (var n = 0; n < 8; n++)
+            Assert.True(await Queue.Put($"7/.~Ship_{n}/a.sbc", Bytes("x"), Info(n, 7)));
+        await Until(() => Queue.Pending.Count == 0, "the queue to drain");
+        var aside = Path.Combine(Queue.Folder, "set-aside");
+        await Until(() => Directory.GetDirectories(aside).Length == 5, "the old ones to go");
+        Assert.Contains(
+            Directory.GetFiles(aside, "item.json", SearchOption.AllDirectories),
+            file => File.ReadAllText(file).Contains(".~Ship_7/")
+        );
+    }
+
+    [Fact]
+    public async Task AStopWaitsForBackupsThatHaveNoSlotYet()
+    {
+        var slots = (SemaphoreSlim)
+            typeof(GridBackupService)
+                .GetField("backupSlots", BindingFlags.NonPublic | BindingFlags.Instance)
+                .GetValue(rig.Service);
+        while (slots.CurrentCount > 0)
+            await slots.WaitAsync();
+        var reason = Enum.ToObject(
+            typeof(GridBackupService).GetNestedType("BackupReason", BindingFlags.NonPublic),
+            3
+        );
+        for (var n = 1; n <= 10; n++)
+            Assert.True(
+                (bool)
+                    rig.Call(
+                        "BackupLater",
+                        7L,
+                        new List<MyObjectBuilder_CubeGrid>
+                        {
+                            new() { EntityId = n, DisplayName = ".~Ship" },
+                        },
+                        reason,
+                        false
+                    )
+            );
+        int Running() =>
+            (int)
+                typeof(GridBackupService)
+                    .GetField("runningBackups", BindingFlags.NonPublic | BindingFlags.Instance)
+                    .GetValue(rig.Service);
+        Assert.Equal(10, Running());
+        var free = Task.Run(async () =>
+        {
+            await Task.Delay(300);
+            slots.Release(4);
+        });
+        // The game's serializer doesn't work here, so that they are written is for a cluster test
+        rig.Service.Stop();
+        Assert.Equal(0, Running());
+        await free;
     }
 
     [Fact]
@@ -443,6 +602,9 @@ public sealed class SharedStoreTests : IDisposable
         // Every name fits, the whole key with the plugin's folder is over 512 bytes
         await Assert.ThrowsAsync<BackupRefusedException>(() =>
             Shared.Put($"{new string('p', 220)}/{new string('g', 220)}/a.sbc", Bytes("x"), info)
+        );
+        await Assert.ThrowsAsync<BackupRefusedException>(() =>
+            Shared.Put("7/.~Ship_1/a.sbc", Bytes("x"), info)
         );
         Assert.True(await Shared.Put($"7/{new string('\u8239', 60)}_1/a.sbc", Bytes("x"), info));
     }
