@@ -28,7 +28,11 @@ with the same data folder. A node that is removed for good after such a stop kee
 those backups on its disk.
 When it is full a backup is refused and taken at a later scan. Listings, the
 owner index and the hourly deletion of old backups are answered from the
-storage service's index. No storage call runs on the game thread.
+storage service's index. No storage call runs on the game thread, except
+for a command typed into the server console, which waits for its answer.
+
+`list` and `find` ask for all the folders they need at once, so on a Host far from
+the storage they take a few network round trips, however many ships there are.
 
 At most four backups are serialized and queued at once, and a backup and its
 retention list only the grid's own folder. A backup the storage will never take
@@ -110,7 +114,8 @@ plugin also keeps a loss log: each player-owned grid it backs up that leaves
 the world, with the cause (destroyed, deleted, cleanup, ground, merged,
 stored in Hangar or unknown), in the backup folder. Every big owner of a
 backup is recorded, so a grid is listed for each of them, by the companion
-operations and by `!gridbackup list`. See
+operations and by `!gridbackup list`. Someone who is in none of a grid's kept
+backups, such as a former owner, doesn't see it. See
 [docs/CompanionOperations.md](docs/CompanionOperations.md) for the JSON
 contract and how the causes are told apart.
 
