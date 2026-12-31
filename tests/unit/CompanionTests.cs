@@ -3,10 +3,13 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
+using Sandbox.Game.Entities;
 using ServerPlugin;
+using VRage.Game.Entity;
 using VRageMath;
 using Xunit;
 
@@ -269,6 +272,54 @@ public sealed class CompanionMemberTests : IDisposable
 
     private Task<string> Call(string operation, string payload) =>
         rig.Plugin.HandleQuasarCompanionRequestAsync(operation, payload, CancellationToken.None);
+
+    private static MyCubeGrid Grid(long id, bool saved)
+    {
+        // Only the two fields the check reads: a grid needs a running game
+        var grid = (MyCubeGrid)RuntimeHelpers.GetUninitializedObject(typeof(MyCubeGrid));
+        typeof(MyEntity).GetField("m_entityId", Any).SetValue(grid, id);
+        grid.Save = saved;
+        return grid;
+    }
+
+    [Fact]
+    public void TheCopyOfAnotherNodesGridIsNoLossWhenItCloses()
+    {
+        var losses = rig.Plugin.Losses;
+        var ship = Grid(7, saved: true);
+        Assert.False(losses.LivesOn(ship));
+        // It moves: the node goes on showing it, for as long as somebody is near
+        losses.Leaving(7);
+        ship.Save = false;
+        losses.Left(7);
+        Assert.True(losses.LivesOn(ship));
+        // One that never was on this node
+        Assert.True(losses.LivesOn(Grid(8, saved: false)));
+        // It is back
+        ship.Save = true;
+        losses.Arrived(7, null);
+        Assert.False(losses.LivesOn(ship));
+    }
+
+    [Theory]
+    [InlineData("left")]
+    [InlineData("stayed")]
+    [InlineData("crash")]
+    public void AMoveHidesNoLossOnceItIsOver(string end)
+    {
+        var losses = rig.Plugin.Losses;
+        var ship = Grid(7, saved: true);
+        losses.Leaving(7);
+        Assert.True(losses.LivesOn(ship));
+        if (end == "left")
+            losses.Left(7);
+        else if (end == "stayed")
+            losses.Stayed(7);
+        else
+            // The other node crashed and no hook came; the next scan finds the grid here for good
+            losses.Settled(7);
+        Assert.False(losses.LivesOn(ship));
+    }
 
     [Fact]
     public void TheManifestIdNamesTheHandler()

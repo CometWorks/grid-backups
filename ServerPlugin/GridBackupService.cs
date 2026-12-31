@@ -247,7 +247,8 @@ public sealed partial class GridBackupService
             return;
 
         nextScanUtc = now.AddSeconds(Math.Max(1, Config.ScanIntervalSeconds));
-        if (NodeHold(now) == null)
+        // A node that starts takes no backups yet, but notes what it loses
+        if (NodeHold(now) is null or NodeStarting)
             ScanAndQueue(now);
     }
 
@@ -386,6 +387,7 @@ public sealed partial class GridBackupService
                 plugin.Losses?.Track(group.Grids.First(g => g.EntityId == key));
             if (GridHold(key, now) != null)
                 continue;
+            plugin.Losses?.Settled(key);
 
             BackupReason reason;
             lock (stateLock)
@@ -418,7 +420,7 @@ public sealed partial class GridBackupService
                     states.Remove(key);
         }
 
-        plugin.Losses?.Prune(now);
+        plugin.Losses?.Prune(now, seen);
     }
 
     private BackupReason GetBackupReason(GridState state, int blockCount, DateTime now)

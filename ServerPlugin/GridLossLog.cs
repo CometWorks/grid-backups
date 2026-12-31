@@ -64,8 +64,8 @@ public sealed class GridLossLog : IPluginGridHandover
     private readonly Dictionary<long, (string Cause, DateTime Utc)> lastBlockRemoval =
         new Dictionary<long, (string, DateTime)>();
 
-    // Grids moving to another node, until a while after the move ended
-    private readonly Dictionary<long, DateTime> handingOver = new Dictionary<long, DateTime>();
+    // Grids captured for a move, an unload or a drain, until that ends either way
+    private readonly HashSet<long> leaving = new HashSet<long>();
     private readonly HashSet<long> suppressed = new HashSet<long>();
     private MyDamageSystem damageSystem;
     private bool handoverRegistered;
@@ -183,15 +183,20 @@ public sealed class GridLossLog : IPluginGridHandover
         grid.OnMarkForClose += OnGridClosing;
     }
 
-    // Drops what the next close can't need any more
-    public void Prune(DateTime nowUtc)
+    // The node has the grid for good: a move whose end no hook told, as after a crash of the other
+    // node, is over
+    public void Settled(long gridId) => leaving.Remove(gridId);
+
+    // Drops what the next close can't need any more. A grid that closed here without a loss is known
+    // until the next scan doesn't see it.
+    public void Prune(DateTime nowUtc, HashSet<long> seen)
     {
+        foreach (var id in tracked.Keys.ToList())
+            if (!seen.Contains(id) && !leaving.Contains(id) && !MyEntities.EntityExists(id))
+                tracked.Remove(id);
         foreach (var id in lastBlockRemoval.Keys.ToList())
             if (nowUtc - lastBlockRemoval[id].Utc > RestoreLogic.RemovalWindow)
                 lastBlockRemoval.Remove(id);
-        foreach (var id in handingOver.Keys.ToList())
-            if (handingOver[id] < nowUtc)
-                handingOver.Remove(id);
     }
 
     // The next close of this grid is not a loss: an undo of a restore
@@ -210,10 +215,17 @@ public sealed class GridLossLog : IPluginGridHandover
             );
     }
 
+    // Closes that are no loss, as the grid lives on: for a move or an unload, and the copy of another
+    // node's grid, which this node shows and doesn't save. Such a copy closes minutes after a move, or
+    // without one, and the grid's own node notes its loss.
+    public bool LivesOn(MyCubeGrid grid) => !grid.Save || leaving.Contains(grid.EntityId);
+
     private void OnGridClosing(MyEntity entity)
     {
         entity.OnMarkForClose -= OnGridClosing;
         if (entity is not MyCubeGrid grid || !tracked.TryGetValue(grid.EntityId, out var known))
+            return;
+        if (LivesOn(grid))
             return;
 
         tracked.Remove(grid.EntityId);
@@ -221,8 +233,6 @@ public sealed class GridLossLog : IPluginGridHandover
             return;
         // A server stopping or a world unloading closes everything
         if (MyEntities.IsClosingAll || MySession.Static == null || !MySession.Static.Ready)
-            return;
-        if (handingOver.ContainsKey(grid.EntityId))
             return;
         // A cluster node that is not serving (draining, fenced after a link loss, stopping) unloads
         // its partitions: those grids live on elsewhere
@@ -296,15 +306,31 @@ public sealed class GridLossLog : IPluginGridHandover
 
     public byte[] Leaving(long gridId)
     {
-        handingOver[gridId] = DateTime.MaxValue;
+        leaving.Add(gridId);
         return null;
     }
 
-    public void Left(long gridId) => handingOver[gridId] = DateTime.UtcNow.AddSeconds(30);
+    public void Left(long gridId) => leaving.Remove(gridId);
 
-    public void Stayed(long gridId) => handingOver.Remove(gridId);
+    public void Stayed(long gridId) => Here(gridId);
 
-    public void Arrived(long gridId, byte[] state) => plugin.Backups?.Arrived(gridId);
+    public void Arrived(long gridId, byte[] state)
+    {
+        Here(gridId);
+        plugin.Backups?.Arrived(gridId);
+    }
+
+    // The entity can be a new one: the copy closed, and the grid was built from its state
+    private void Here(long gridId)
+    {
+        leaving.Remove(gridId);
+        if (
+            tracked.ContainsKey(gridId)
+            && MyEntities.TryGetEntityById(gridId, out var entity)
+            && entity is MyCubeGrid { MarkedForClose: false } grid
+        )
+            Track(grid);
+    }
 
     // --- storage ----------------------------------------------------------------
 

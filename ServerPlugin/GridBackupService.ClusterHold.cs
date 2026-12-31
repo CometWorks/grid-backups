@@ -31,6 +31,7 @@ public sealed partial class GridBackupService
     private PluginClusterClient cluster;
     private volatile bool stopping;
     private DateTime servingSinceUtc = DateTime.MaxValue;
+    private const string NodeStarting = "node starting";
     private string nodeHold;
 
     // Owned partition -> its generation and since when this node has it
@@ -164,7 +165,7 @@ public sealed partial class GridBackupService
         foreach (var grid in arrivedUtc.Where(pair => now - pair.Value >= Settle).ToList())
             arrivedUtc.Remove(grid.Key);
 
-        return now - servingSinceUtc < Settle ? "node starting" : null;
+        return now - servingSinceUtc < Settle ? NodeStarting : null;
     }
 
     // Why this node must not back up the grid group of entityId now, or null.
